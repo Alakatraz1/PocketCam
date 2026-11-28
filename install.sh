@@ -75,7 +75,7 @@ EOF
 
 echo "=== [4/5] Installing prebuilt PocketCam.apk to Android phone (if plugged in) ==="
 if "${ADB}" get-state >/dev/null 2>&1; then
-  "${ADB}" install -r -g "${BIN_DIR}/PocketCam.apk"
+  "${ADB}" install --no-incremental -r -g "${BIN_DIR}/PocketCam.apk"
   "${ADB}" shell pm grant com.pocketcam.app android.permission.CAMERA || true
   "${ADB}" shell pm grant com.pocketcam.app android.permission.RECORD_AUDIO || true
   "${ADB}" shell am start -n com.pocketcam.app/.MainActivity >/dev/null 2>&1 || true

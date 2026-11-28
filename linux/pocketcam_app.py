@@ -270,7 +270,7 @@ class StreamController:
             if not APK_PATH.exists():
                 return False, f"Missing {APK_PATH} — run build.sh"
             self._emit_status("installing", "Installing PocketCam onto your phone...")
-            inst = self._adb("-s", serial, "install", "-r", "-g", str(APK_PATH), timeout=30.0)
+            inst = self._adb("-s", serial, "install", "--no-incremental", "-r", "-g", str(APK_PATH), timeout=30.0)
             if inst.returncode != 0:
                 return False, f"APK install failed: {inst.stderr.strip()}"
 

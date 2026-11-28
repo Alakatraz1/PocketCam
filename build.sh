@@ -92,6 +92,7 @@ if [[ ! -f "${KEYSTORE}" ]]; then
 fi
 
 "${BUILD_TOOLS}/apksigner" sign \
+  --v4-signing-enabled false \
   --ks "${KEYSTORE}" \
   --ks-key-alias pocketcam \
   --ks-pass pass:pocketcam123 \
