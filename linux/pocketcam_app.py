@@ -84,6 +84,17 @@ def is_port_open(host: str, port: int, timeout: float = 0.3) -> bool:
         return False
 
 
+def is_phone_control_alive(host: str, port: int, timeout: float = 0.4) -> bool:
+    """Verifies phone CameraStreamerService is actually active behind adb forward (receives JSON bytes, not EOF)."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as s:
+            s.settimeout(timeout)
+            s.sendall(b"STATUS\n")
+            return len(s.recv(16)) > 0
+    except OSError:
+        return False
+
+
 def recv_exact(sock: socket.socket, n: int) -> bytes:
     chunks = []
     rem = n
@@ -278,6 +289,7 @@ class StreamController:
                 if status == "device":
                     self._adb(
                         "-s", serial, "shell", "am", "broadcast",
+                        "--include-stopped-packages",
                         "-n", f"{ANDROID_PKG}/.UsbPromptReceiver",
                         "-a", f"{ANDROID_PKG}.USB_CONNECTED",
                     )
@@ -337,11 +349,12 @@ class StreamController:
             self._adb("-s", serial, "forward", f"tcp:{SPOOL_PORT}", f"tcp:{SPOOL_PORT}")
 
         # If PocketCam isn't open on the phone, send ONE push notification per USB plug-in — NEVER force-open!
-        if not is_port_open("127.0.0.1", CONTROL_PORT, timeout=0.35):
+        if not is_phone_control_alive("127.0.0.1", CONTROL_PORT, timeout=0.35):
             if serial != self._prompted_usb_serial:
                 self._prompted_usb_serial = serial
                 self._adb(
                     "-s", serial, "shell", "am", "broadcast",
+                    "--include-stopped-packages",
                     "-n", f"{ANDROID_PKG}/.UsbPromptReceiver",
                     "-a", f"{ANDROID_PKG}.USB_CONNECTED",
                 )
