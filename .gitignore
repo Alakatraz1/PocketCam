@@ -1,0 +1,12 @@
+# Build intermediates & local signing keys (prebuilt binaries live in bin/)
+/build/
+/dist/
+*.jks
+*.keystore
+*.idsig
+__pycache__/
+*.pyc
+
+# Recorded 4K studio videos & temporary incoming spools
+/videos/*
+!/videos/.gitkeep

@@ -1,0 +1,655 @@
+package com.pocketcam.app;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.ServiceConnection;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Matrix;
+import android.graphics.SurfaceTexture;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.IBinder;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.TextureView;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.SeekBar;
+import android.widget.TextView;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+public class MainActivity extends Activity implements CameraStreamerService.StateListener {
+    private static final int REQ_PERMS = 101;
+
+    private CameraStreamerService service;
+    private boolean bound = false;
+
+    private TextureView textureView;
+    private Button tabWebcam;
+    private Button tab4k;
+    private TextView statusBadge;
+    private TextView subStatusText;
+    private Button btnRes;
+    private Button btnDim;
+
+    private LinearLayout studioCard;
+    private TextView studioInfoText;
+    private Button btnRecord4k;
+
+    private Button btnFlip;
+    private Button btnRotate;
+    private Button btnMirror;
+    private Button btnTorch;
+    private SeekBar zoomSlider;
+    private TextView zoomLabel;
+    private FrameLayout dimOverlay;
+
+    private int lastStreamW = 1920;
+    private int lastStreamH = 1080;
+    private boolean updatingUiFromState = false;
+
+    private final ServiceConnection conn = new ServiceConnection() {
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder binder) {
+            CameraStreamerService.LocalBinder lb = (CameraStreamerService.LocalBinder) binder;
+            service = lb.getService();
+            bound = true;
+            service.setStateListener(MainActivity.this);
+            if (textureView != null && textureView.isAvailable()) {
+                service.attachPreviewTexture(textureView.getSurfaceTexture());
+            }
+        }
+
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+            bound = false;
+            service = null;
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        requestWindowFeature(Window.FEATURE_NO_TITLE);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true);
+            setTurnScreenOn(true);
+        }
+        getWindow().addFlags(
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                        | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+                        | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+        );
+        getWindow().setStatusBarColor(Color.parseColor("#090D16"));
+        getWindow().setNavigationBarColor(Color.parseColor("#090D16"));
+
+        buildUi();
+        ensurePermissionsAndStart();
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (hasCameraPermission()) {
+            startAndBindService();
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        if (bound && service != null) {
+            service.setStateListener(null);
+        }
+        super.onStop();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (bound) {
+            try {
+                unbindService(conn);
+            } catch (Exception ignored) {
+            }
+            bound = false;
+        }
+        super.onDestroy();
+    }
+
+    private boolean hasCameraPermission() {
+        return checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void ensurePermissionsAndStart() {
+        List<String> needed = new ArrayList<>();
+        if (!hasCameraPermission()) {
+            needed.add(Manifest.permission.CAMERA);
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.RECORD_AUDIO);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.POST_NOTIFICATIONS);
+            }
+        }
+        if (!needed.isEmpty()) {
+            requestPermissions(needed.toArray(new String[0]), REQ_PERMS);
+        } else {
+            startAndBindService();
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (hasCameraPermission()) {
+            startAndBindService();
+        } else {
+            statusBadge.setText("CAMERA PERMISSION REQUIRED");
+            statusBadge.setBackground(makePill("#DC2626", 20));
+            subStatusText.setText("Grant Camera permission in Settings.");
+        }
+    }
+
+    private void startAndBindService() {
+        Intent svcIntent = new Intent(this, CameraStreamerService.class);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(svcIntent);
+        } else {
+            startService(svcIntent);
+        }
+        if (!bound) {
+            bindService(svcIntent, conn, Context.BIND_AUTO_CREATE);
+        }
+    }
+
+    private void buildUi() {
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.parseColor("#090D16"));
+
+        // 1. Live Camera TextureView
+        textureView = new TextureView(this);
+        textureView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            @Override
+            public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
+                configurePreviewTransform(width, height);
+                if (bound && service != null) {
+                    service.attachPreviewTexture(surface);
+                }
+            }
+
+            @Override
+            public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) {
+                configurePreviewTransform(width, height);
+            }
+
+            @Override
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
+                if (bound && service != null) {
+                    service.detachPreviewTexture(surface);
+                    return false;
+                }
+                return true;
+            }
+
+            @Override
+            public void onSurfaceTextureUpdated(SurfaceTexture surface) {
+            }
+        });
+        root.addView(textureView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
+        ));
+
+        // 2. Top Header Overlay with Mode Switcher (Webcam vs 4K Studio)
+        LinearLayout topPanel = new LinearLayout(this);
+        topPanel.setOrientation(LinearLayout.VERTICAL);
+        topPanel.setPadding(dp(16), dp(18), dp(16), dp(16));
+        topPanel.setBackground(makeScrim(true));
+
+        // Segmented Mode Toggle Bar
+        LinearLayout modeBar = new LinearLayout(this);
+        modeBar.setOrientation(LinearLayout.HORIZONTAL);
+        modeBar.setPadding(dp(4), dp(4), dp(4), dp(4));
+        modeBar.setBackground(makePill("#CC0F172A", 22));
+        LinearLayout.LayoutParams modeBarLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        modeBarLp.bottomMargin = dp(10);
+
+        tabWebcam = makeTabButton("Webcam (1080p Live)", true);
+        tabWebcam.setOnClickListener(v -> {
+            if (service != null) service.setMode("webcam");
+        });
+
+        tab4k = makeTabButton("4K Studio Capture", false);
+        tab4k.setOnClickListener(v -> {
+            if (service != null) service.setMode("4k_studio");
+        });
+
+        modeBar.addView(tabWebcam, new LinearLayout.LayoutParams(0, dp(36), 1f));
+        modeBar.addView(tab4k, new LinearLayout.LayoutParams(0, dp(36), 1f));
+        topPanel.addView(modeBar, modeBarLp);
+
+        // Status Row
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        statusBadge = new TextView(this);
+        statusBadge.setText("USB WEBCAM READY");
+        statusBadge.setTextColor(Color.WHITE);
+        statusBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        statusBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        statusBadge.setPadding(dp(12), dp(6), dp(12), dp(6));
+        statusBadge.setBackground(makePill("#D97706", 20));
+        LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+        );
+        badgeLp.rightMargin = dp(8);
+        topRow.addView(statusBadge, badgeLp);
+
+        btnRes = makeSmallButton("1080p", "#1E293B");
+        btnRes.setOnClickListener(v -> {
+            if (service == null) return;
+            if (lastStreamW >= 1920) {
+                service.setResolution(1280, 720);
+            } else {
+                service.setResolution(1920, 1080);
+            }
+        });
+        LinearLayout.LayoutParams resLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)
+        );
+        resLp.rightMargin = dp(8);
+        topRow.addView(btnRes, resLp);
+
+        btnDim = makeSmallButton("OLED Dim", "#1E293B");
+        btnDim.setOnClickListener(v -> setDimMode(true));
+        topRow.addView(btnDim, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)
+        ));
+
+        topPanel.addView(topRow);
+
+        subStatusText = new TextView(this);
+        subStatusText.setText("Plug USB cable into Linux PC — auto-connects");
+        subStatusText.setTextColor(Color.parseColor("#CBD5E1"));
+        subStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        subStatusText.setPadding(dp(4), dp(6), dp(4), 0);
+        topPanel.addView(subStatusText);
+
+        root.addView(topPanel, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+        ));
+
+        // 3. Bottom Control Dock (includes 4K Studio Capture Panel when in 4K mode)
+        LinearLayout bottomDock = new LinearLayout(this);
+        bottomDock.setOrientation(LinearLayout.VERTICAL);
+        bottomDock.setPadding(dp(16), dp(16), dp(16), dp(22));
+        bottomDock.setBackground(makeScrim(false));
+
+        // 4K Studio Capture Panel (shown when mode == "4k_studio")
+        studioCard = new LinearLayout(this);
+        studioCard.setOrientation(LinearLayout.VERTICAL);
+        studioCard.setPadding(dp(14), dp(12), dp(14), dp(12));
+        studioCard.setBackground(makePill("#E60F172A", 16));
+        studioCard.setVisibility(View.GONE);
+        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        scLp.bottomMargin = dp(12);
+
+        studioInfoText = new TextView(this);
+        studioInfoText.setText("4K Studio Spool • Sends raw 4K frames over USB & auto-cleans phone");
+        studioInfoText.setTextColor(Color.parseColor("#E2E8F0"));
+        studioInfoText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        studioInfoText.setGravity(Gravity.CENTER);
+        studioInfoText.setPadding(0, 0, 0, dp(10));
+        studioCard.addView(studioInfoText);
+
+        btnRecord4k = new Button(this);
+        btnRecord4k.setAllCaps(false);
+        btnRecord4k.setText("●  RECORD 4K STUDIO VIDEO");
+        btnRecord4k.setTextColor(Color.WHITE);
+        btnRecord4k.setTypeface(Typeface.DEFAULT_BOLD);
+        btnRecord4k.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        btnRecord4k.setBackground(makePill("#DC2626", 24));
+        btnRecord4k.setOnClickListener(v -> {
+            if (service != null) service.toggleStudioRecording();
+        });
+        studioCard.addView(btnRecord4k, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48)
+        ));
+
+        bottomDock.addView(studioCard, scLp);
+
+        // Zoom Row
+        LinearLayout zoomRow = new LinearLayout(this);
+        zoomRow.setOrientation(LinearLayout.HORIZONTAL);
+        zoomRow.setGravity(Gravity.CENTER_VERTICAL);
+        zoomRow.setPadding(0, 0, 0, dp(10));
+
+        zoomLabel = new TextView(this);
+        zoomLabel.setText("1.0x");
+        zoomLabel.setTextColor(Color.WHITE);
+        zoomLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        zoomLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        zoomLabel.setWidth(dp(46));
+        zoomRow.addView(zoomLabel);
+
+        zoomSlider = new SeekBar(this);
+        zoomSlider.setMax(90);
+        zoomSlider.setProgress(0);
+        zoomSlider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                float z = 1.0f + (progress / 10.0f);
+                zoomLabel.setText(String.format(Locale.US, "%.1fx", z));
+                if (fromUser && !updatingUiFromState && service != null) {
+                    service.setZoom(z);
+                }
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+            }
+        });
+        zoomRow.addView(zoomSlider, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+        ));
+
+        float[] presets = {1.0f, 2.0f, 5.0f};
+        for (float pz : presets) {
+            Button zb = makeSmallButton((int) pz + "x", "#334155");
+            zb.setOnClickListener(v -> {
+                if (service != null) service.setZoom(pz);
+            });
+            LinearLayout.LayoutParams zlp = new LinearLayout.LayoutParams(dp(42), dp(32));
+            zlp.leftMargin = dp(6);
+            zoomRow.addView(zb, zlp);
+        }
+        bottomDock.addView(zoomRow);
+
+        // Action Buttons Row
+        LinearLayout actionRow = new LinearLayout(this);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionRow.setGravity(Gravity.CENTER);
+
+        btnFlip = makeActionButton("Rear", "#0F766E");
+        btnFlip.setOnClickListener(v -> {
+            if (service != null) service.flipCamera();
+        });
+
+        btnRotate = makeActionButton("Rot 0°", "#1E293B");
+        btnRotate.setOnClickListener(v -> {
+            if (service != null) service.cycleRotation();
+        });
+
+        btnMirror = makeActionButton("Mirror", "#1E293B");
+        btnMirror.setOnClickListener(v -> {
+            if (service != null) service.toggleMirror();
+        });
+
+        btnTorch = makeActionButton("Torch", "#1E293B");
+        btnTorch.setOnClickListener(v -> {
+            if (service != null) service.toggleTorch();
+        });
+
+        Button btnStop = makeActionButton("Exit", "#991B1B");
+        btnStop.setOnClickListener(v -> {
+            stopService(new Intent(this, CameraStreamerService.class));
+            finish();
+        });
+
+        addWeighted(actionRow, btnFlip);
+        addWeighted(actionRow, btnRotate);
+        addWeighted(actionRow, btnMirror);
+        addWeighted(actionRow, btnTorch);
+        addWeighted(actionRow, btnStop);
+
+        bottomDock.addView(actionRow);
+
+        root.addView(bottomDock, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+        ));
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            root.setOnApplyWindowInsetsListener((v, insets) -> {
+                android.graphics.Insets sys = insets.getInsets(
+                        android.view.WindowInsets.Type.systemBars()
+                                | android.view.WindowInsets.Type.displayCutout()
+                );
+                topPanel.setPadding(dp(16) + sys.left, dp(10) + sys.top, dp(16) + sys.right, dp(14));
+                bottomDock.setPadding(dp(16) + sys.left, dp(16), dp(16) + sys.right, dp(16) + sys.bottom);
+                return insets;
+            });
+        }
+
+        // 4. Pure Black OLED Saver Overlay (tap anywhere to wake)
+        dimOverlay = new FrameLayout(this);
+        dimOverlay.setBackgroundColor(Color.BLACK);
+        dimOverlay.setVisibility(View.GONE);
+        TextView dimHint = new TextView(this);
+        dimHint.setText("PocketCam Active (OLED Power Saver)\nTap anywhere to show preview");
+        dimHint.setTextColor(Color.parseColor("#475569"));
+        dimHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        dimHint.setGravity(Gravity.CENTER);
+        dimOverlay.addView(dimHint, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+        ));
+        dimOverlay.setOnClickListener(v -> setDimMode(false));
+        root.addView(dimOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+
+        setContentView(root);
+    }
+
+    private void setDimMode(boolean dim) {
+        dimOverlay.setVisibility(dim ? View.VISIBLE : View.GONE);
+        WindowManager.LayoutParams lp = getWindow().getAttributes();
+        lp.screenBrightness = dim ? 0.01f : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+        getWindow().setAttributes(lp);
+    }
+
+    private void configurePreviewTransform(int viewW, int viewH) {
+        if (textureView == null || viewW == 0 || viewH == 0) return;
+        float bufW = lastStreamH;
+        float bufH = lastStreamW;
+
+        float scale = Math.max((float) viewW / bufW, (float) viewH / bufH);
+        float scaledW = bufW * scale;
+        float scaledH = bufH * scale;
+
+        Matrix m = new Matrix();
+        m.setScale(scaledW / viewW, scaledH / viewH, viewW / 2f, viewH / 2f);
+        textureView.setTransform(m);
+    }
+
+    @Override
+    public void onStateChanged(CameraStreamerService.StreamState st) {
+        updatingUiFromState = true;
+        try {
+            lastStreamW = st.width;
+            lastStreamH = st.height;
+            if (textureView != null && textureView.isAvailable()) {
+                configurePreviewTransform(textureView.getWidth(), textureView.getHeight());
+            }
+
+            boolean is4kMode = "4k_studio".equals(st.mode);
+            tabWebcam.setBackground(makePill(is4kMode ? "#00000000" : "#059669", 18));
+            tab4k.setBackground(makePill(is4kMode ? "#7C3AED" : "#00000000", 18));
+
+            studioCard.setVisibility(is4kMode ? View.VISIBLE : View.GONE);
+            btnRes.setVisibility(is4kMode ? View.GONE : View.VISIBLE);
+
+            if (is4kMode) {
+                String oisTag = st.hasOis ? " • OIS ON" : "";
+                if (st.studioRecording) {
+                    long mm = st.recSec / 60;
+                    long ss = st.recSec % 60;
+                    statusBadge.setText(String.format(Locale.US,
+                            "REC 4K (%02d:%02d) • %dx%d%s", mm, ss, st.studioWidth, st.studioHeight, oisTag));
+                    statusBadge.setBackground(makePill("#DC2626", 20));
+                    studioInfoText.setText(String.format(Locale.US,
+                            "Captured: %d  •  Sent & Cleaned: %d  •  Phone Queue: %d",
+                            st.captured4k, st.sent4k, st.pending4k));
+                    btnRecord4k.setText("■  STOP & MASTER 4K ON LAPTOP");
+                    btnRecord4k.setBackground(makePill("#B91C1C", 24));
+                    btnRecord4k.setEnabled(true);
+                } else if (st.studioDraining) {
+                    statusBadge.setText("FINISHING USB TRANSFER...");
+                    statusBadge.setBackground(makePill("#D97706", 20));
+                    studioInfoText.setText(String.format(Locale.US,
+                            "Sending remaining %d frames to laptop & cleaning phone...", st.pending4k));
+                    btnRecord4k.setText("Transferring & Cleaning...");
+                    btnRecord4k.setBackground(makePill("#475569", 24));
+                    btnRecord4k.setEnabled(false);
+                } else {
+                    statusBadge.setText(String.format(Locale.US,
+                            "4K STUDIO READY • %dx%d%s", st.studioWidth, st.studioHeight, oisTag));
+                    statusBadge.setBackground(makePill("#7C3AED", 20));
+                    studioInfoText.setText(
+                            "Laptop synced to 4K Mode • Streams raw 4K frames & auto-cleans phone");
+                    btnRecord4k.setText("●  RECORD 4K STUDIO VIDEO");
+                    btnRecord4k.setBackground(makePill("#DC2626", 24));
+                    btnRecord4k.setEnabled(true);
+                }
+            } else {
+                if (st.connectedClients > 0) {
+                    statusBadge.setText(String.format(Locale.US,
+                            "LIVE WEBCAM • %dx%d %dfps", st.width, st.height, st.fps));
+                    statusBadge.setBackground(makePill("#059669", 20));
+                } else {
+                    statusBadge.setText(String.format(Locale.US,
+                            "WAITING FOR PC • %dx%d", st.width, st.height));
+                    statusBadge.setBackground(makePill("#D97706", 20));
+                }
+            }
+
+            String camName = "back".equals(st.facing) ? "Rear Lens" : "Front Lens";
+            String outInfo = is4kMode
+                    ? "Saves to videos/ folder on PC"
+                    : ((st.wifiIp != null && !st.wifiIp.isEmpty())
+                    ? ("Wi-Fi " + st.wifiIp + ":" + CameraStreamerService.VIDEO_PORT)
+                    : ("USB Port " + CameraStreamerService.VIDEO_PORT));
+            subStatusText.setText(camName + " • " + outInfo);
+
+            boolean lockControls = st.studioRecording;
+            btnFlip.setEnabled(!lockControls);
+            btnRotate.setEnabled(!lockControls);
+            btnMirror.setEnabled(!lockControls);
+            btnFlip.setAlpha(lockControls ? 0.45f : 1.0f);
+            btnRotate.setAlpha(lockControls ? 0.45f : 1.0f);
+            btnMirror.setAlpha(lockControls ? 0.45f : 1.0f);
+
+            btnRes.setText(st.width >= 1920 ? "1080p" : "720p");
+            btnFlip.setText("back".equals(st.facing) ? "Rear" : "Front");
+            btnRotate.setText("Rot " + st.userRotation + "°");
+            btnMirror.setBackground(makePill(st.mirror ? "#2563EB" : "#1E293B", 12));
+
+            btnTorch.setEnabled(st.hasFlash);
+            btnTorch.setAlpha(st.hasFlash ? 1.0f : 0.4f);
+            btnTorch.setBackground(makePill(st.torch ? "#CA8A04" : "#1E293B", 12));
+
+            int maxSteps = Math.max(10, Math.round((st.maxZoom - 1.0f) * 10f));
+            zoomSlider.setMax(maxSteps);
+            int curStep = Math.round((st.zoom - 1.0f) * 10f);
+            zoomSlider.setProgress(Math.max(0, Math.min(maxSteps, curStep)));
+            zoomLabel.setText(String.format(Locale.US, "%.1fx", st.zoom));
+        } finally {
+            updatingUiFromState = false;
+        }
+    }
+
+    private Button makeTabButton(String text, boolean active) {
+        Button b = new Button(this);
+        b.setAllCaps(false);
+        b.setText(text);
+        b.setTextColor(Color.WHITE);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        b.setPadding(dp(8), 0, dp(8), 0);
+        b.setBackground(makePill(active ? "#059669" : "#00000000", 18));
+        return b;
+    }
+
+    private void addWeighted(LinearLayout row, View child) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        lp.leftMargin = dp(3);
+        lp.rightMargin = dp(3);
+        row.addView(child, lp);
+    }
+
+    private Button makeSmallButton(String text, String hexBg) {
+        Button b = new Button(this);
+        b.setAllCaps(false);
+        b.setText(text);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        b.setPadding(dp(10), 0, dp(10), 0);
+        b.setBackground(makePill(hexBg, 16));
+        return b;
+    }
+
+    private Button makeActionButton(String text, String hexBg) {
+        Button b = new Button(this);
+        b.setAllCaps(false);
+        b.setText(text);
+        b.setTextColor(Color.WHITE);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        b.setPadding(dp(4), 0, dp(4), 0);
+        b.setBackground(makePill(hexBg, 12));
+        return b;
+    }
+
+    private GradientDrawable makePill(String hexColor, int radiusDp) {
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(Color.parseColor(hexColor));
+        gd.setCornerRadius(dp(radiusDp));
+        return gd;
+    }
+
+    private GradientDrawable makeScrim(boolean topDown) {
+        int[] colors = topDown
+                ? new int[]{Color.parseColor("#E6090D16"), Color.parseColor("#00090D16")}
+                : new int[]{Color.parseColor("#00090D16"), Color.parseColor("#EE090D16")};
+        GradientDrawable gd = new GradientDrawable(
+                topDown ? GradientDrawable.Orientation.TOP_BOTTOM : GradientDrawable.Orientation.BOTTOM_TOP,
+                colors
+        );
+        return gd;
+    }
+
+    private int dp(int val) {
+        return Math.round(val * getResources().getDisplayMetrics().density);
+    }
+}
