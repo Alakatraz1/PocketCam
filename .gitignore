@@ -10,3 +10,6 @@ __pycache__/
 # Recorded 4K studio videos & temporary incoming spools
 /videos/*
 !/videos/.gitkeep
+
+# Social media posters & reels
+/content_to_post/
