@@ -53,6 +53,29 @@ ANDROID_PKG = "com.pocketcam.app"
 ANDROID_ACT = "com.pocketcam.app/.MainActivity"
 
 
+_NVENC_CACHE = None
+
+
+def has_nvenc_4k() -> bool:
+    global _NVENC_CACHE
+    if _NVENC_CACHE is not None:
+        return _NVENC_CACHE
+    try:
+        res = subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1",
+                "-frames:v", "1", "-c:v", "h264_nvenc", "-f", "null", "-",
+            ],
+            capture_output=True,
+            timeout=4.0,
+        )
+        _NVENC_CACHE = (res.returncode == 0)
+    except Exception:
+        _NVENC_CACHE = False
+    return _NVENC_CACHE
+
+
 def is_port_open(host: str, port: int, timeout: float = 0.3) -> bool:
     try:
         with socket.create_connection((host, port), timeout=timeout):
@@ -485,21 +508,22 @@ class StreamController:
         session_id = meta.get("sessionId", time.strftime("%Y%m%d_%H%M%S"))
         out_mp4 = VIDEOS_DIR / f"PocketCam_4K_{session_id}.mp4"
         tmp_mp4 = spool_dir / "master_render.mp4"
+        use_nvenc = has_nvenc_4k()
+        enc_label = "NVIDIA NVENC GPU" if use_nvenc else "CPU Fast H.264"
 
         self._emit_studio_event(
             "mastering",
-            f"Mastering {num_frames} 4K frames into {out_mp4.name} (CRF 14 Studio Pass)...",
+            f"Mastering {num_frames} 4K frames via {enc_label} into {out_mp4.name}...",
             received_frames=num_frames,
         )
-        print(f"[4k_studio] Mastering {num_frames} frames -> {out_mp4}", flush=True)
+        print(f"[4k_studio] Mastering {num_frames} frames ({enc_label}) -> {out_mp4}", flush=True)
 
         try:
-            # Compute exact hardware sensor timestamp durations for rock-solid A/V sync
             durations = []
             for i in range(num_frames - 1):
                 dt = (frames_list[i + 1][1] - frames_list[i][1]) / 1_000_000_000.0
                 if dt < 0.015 or dt > 0.5:
-                    dt = 1.0 / 20.0
+                    dt = 1.0 / 24.0
                 durations.append(dt)
             median_dt = sorted(durations)[len(durations) // 2] if durations else (1.0 / 24.0)
             durations.append(median_dt)
@@ -514,7 +538,6 @@ class StreamController:
                 for (fname, _ts), dur in zip(frames_list, durations):
                     cf.write(f"file '{fname}'\n")
                     cf.write(f"duration {dur:.6f}\n")
-                # Repeat final frame per ffconcat demuxer spec
                 cf.write(f"file '{frames_list[-1][0]}'\n")
 
             rot = int(meta.get("rotation", 0)) % 360
@@ -529,8 +552,6 @@ class StreamController:
             if mirror:
                 vf_parts.append("hflip")
 
-            # Subtle optical micro-contrast polish + full 4K resolution preservation
-            vf_parts.append("unsharp=5:5:0.3:5:5:0.0")
             vf_parts.append(f"fps={target_fps}")
             vf_parts.append("format=yuv420p")
             vf_str = ",".join(vf_parts)
@@ -543,37 +564,58 @@ class StreamController:
             if has_audio:
                 cmd += ["-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", str(audio_pcm)]
 
-            cmd += [
-                "-vf", vf_str,
-                "-c:v", "libx264",
-                "-preset", "slow",
-                "-crf", "14",
-                "-profile:v", "high",
-                "-level", "5.1",
-                "-pix_fmt", "yuv420p",
-            ]
+            cmd += ["-vf", vf_str]
+            if use_nvenc:
+                cmd += [
+                    "-c:v", "h264_nvenc",
+                    "-preset", "p6",
+                    "-tune", "hq",
+                    "-rc", "vbr",
+                    "-cq", "18",
+                    "-b:v", "0",
+                    "-profile:v", "high",
+                    "-pix_fmt", "yuv420p",
+                ]
+            else:
+                cmd += [
+                    "-c:v", "libx264",
+                    "-preset", "fast",
+                    "-crf", "18",
+                    "-profile:v", "high",
+                    "-level", "5.1",
+                    "-pix_fmt", "yuv420p",
+                ]
+
             if has_audio:
                 cmd += ["-c:a", "aac", "-b:a", "256k", "-shortest"]
             cmd += ["-movflags", "+faststart", str(tmp_mp4)]
 
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            if res.returncode != 0 or not tmp_mp4.exists():
-                err = res.stderr.strip() or "FFmpeg render failed"
+            # Run render + atomic move + cleanup inside a detached shell so service restarts never abort an active render
+            quoted_ff = " ".join(shlex.quote(x) for x in cmd)
+            post_sh = (
+                f"{quoted_ff} && "
+                f"mv -f {shlex.quote(str(tmp_mp4))} {shlex.quote(str(out_mp4))} && "
+                f"rm -rf {shlex.quote(str(spool_dir))} && "
+                f"(notify-send 'PocketCam 4K Video Ready' {shlex.quote('Saved ' + out_mp4.name)} >/dev/null 2>&1 || true)"
+            )
+            proc = subprocess.Popen(
+                ["sh", "-c", post_sh],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            _, stderr_txt = proc.communicate()
+            if proc.returncode != 0 or not out_mp4.exists():
+                err = (stderr_txt or "").strip() or "FFmpeg render failed"
                 self._emit_studio_event("error", f"Master render failed: {err}")
                 print(f"[4k_studio] ERROR: {err}", flush=True)
                 return
 
-            os.replace(str(tmp_mp4), str(out_mp4))
             size_mb = out_mp4.stat().st_size / (1024 * 1024)
-            shutil.rmtree(spool_dir, ignore_errors=True)
-
             msg = f"Saved 4K Master: {out_mp4.name} ({size_mb:.1f} MB) in {VIDEOS_DIR}"
             self._emit_studio_event("done", msg, received_frames=num_frames, last_video=str(out_mp4))
             print(f"[4k_studio] {msg}", flush=True)
-            subprocess.run(
-                ["notify-send", "PocketCam 4K Video Ready", f"Saved {out_mp4.name} ({size_mb:.1f} MB)"],
-                check=False,
-            )
         except Exception as e:
             self._emit_studio_event("error", f"Mastering error: {e}")
 
@@ -737,6 +779,7 @@ After=default.target
 
 [Service]
 Type=simple
+KillMode=process
 ExecStart=/usr/bin/python3 {Path(__file__).resolve()} --daemon
 Restart=always
 RestartSec=2

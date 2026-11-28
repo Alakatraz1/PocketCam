@@ -78,7 +78,7 @@ PY
 echo "[4/5] Aligning and signing PocketCam.apk (APK Signature Scheme v2/v3)..."
 "${BUILD_TOOLS}/zipalign" -f -p 4 "${BUILD_DIR}/unsigned.apk" "${BUILD_DIR}/aligned.apk"
 
-KEYSTORE="${KEYSTORE_PATH:-${ROOT_DIR}/build/debug-signing.jks}"
+KEYSTORE="${KEYSTORE_PATH:-${ROOT_DIR}/.pocketcam-dev.jks}"
 if [[ ! -f "${KEYSTORE}" ]]; then
   keytool -genkeypair \
     -keystore "${KEYSTORE}" \

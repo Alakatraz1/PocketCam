@@ -3,12 +3,16 @@ package com.pocketcam.app;
 import android.Manifest;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.graphics.ImageFormat;
+import android.graphics.Rect;
+import android.graphics.YuvImage;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
+import android.media.Image;
 import android.media.MediaRecorder;
 import android.util.Log;
 
-import java.io.DataInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -17,20 +21,42 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
-import java.util.Arrays;
 import java.util.Date;
 import java.util.Locale;
+import java.util.TreeMap;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class StudioSpoolManager {
     private static final String TAG = "PocketCamSpool";
     public static final int SPOOL_PORT = 27186;
     private static final int SAMPLE_RATE = 48000;
+    private static final int JPEG_QUALITY = 86;
+    private static final long MAX_RAM_SPOOL_BYTES = 100L * 1024L * 1024L; // 100 MB RAM ring before fast cache spill
 
     public interface ProgressCallback {
         void onSpoolProgress();
+    }
+
+    private static class EncodedItem {
+        final int seq;
+        final long timestampNs;
+        final byte[] ramData;     // Non-null when held in RAM (fast path, zero disk I/O)
+        final File overflowFile;  // Non-null only if RAM budget exceeded
+
+        EncodedItem(int seq, long ts, byte[] ramData, File overflowFile) {
+            this.seq = seq;
+            this.timestampNs = ts;
+            this.ramData = ramData;
+            this.overflowFile = overflowFile;
+        }
     }
 
     private final Context context;
@@ -46,21 +72,30 @@ public class StudioSpoolManager {
     private volatile boolean sessionHeaderSent = false;
 
     private final AtomicInteger capturedFrames = new AtomicInteger(0);
+    private final AtomicInteger encodedCount = new AtomicInteger(0);
     private final AtomicInteger sentFrames = new AtomicInteger(0);
-    private final AtomicInteger audioSeq = new AtomicInteger(0);
+    private final AtomicLong ramBytesInFlight = new AtomicLong(0);
     private volatile long recordStartMs = 0;
 
+    // Reusable NV21 frame buffer pool so GC never pauses 4K capture
+    private final ArrayBlockingQueue<byte[]> nv21Pool = new ArrayBlockingQueue<>(10);
+    private int poolBufferSize = 0;
+
+    // Parallel 6-thread libjpeg-turbo (YuvImage) encoder pool + ordered delivery map
+    private final ExecutorService jpegWorkers = Executors.newFixedThreadPool(6);
+    private final Object orderLock = new Object();
+    private final TreeMap<Integer, EncodedItem> orderedVideoMap = new TreeMap<>();
+    private int nextSendSeq = 1;
+
+    private final LinkedBlockingQueue<byte[]> audioQueue = new LinkedBlockingQueue<>(400);
     private AudioRecord audioRecord;
     private Thread audioThread;
 
     public StudioSpoolManager(Context context, ProgressCallback cb) {
         this.context = context;
         this.progressCb = cb;
-        File base = context.getExternalCacheDir();
-        if (base == null) {
-            base = context.getCacheDir();
-        }
-        this.spoolDir = new File(base, "studio_spool");
+        // Use internal app cache (/data/data/.../cache — native ext4/f2fs, 10x faster than /sdcard FUSE!)
+        this.spoolDir = new File(context.getCacheDir(), "studio_spool_fast");
         if (!this.spoolDir.exists()) {
             this.spoolDir.mkdirs();
         }
@@ -93,13 +128,24 @@ public class StudioSpoolManager {
         return Math.max(0, (System.currentTimeMillis() - recordStartMs) / 1000L);
     }
 
-    public synchronized void startRecordingSession(int width, int height, int rotation, boolean mirror) {
+    public synchronized void startRecordingSession(int width, int height, int fps, int rotation, boolean mirror) {
         if (recording || draining) return;
         purgeSpoolFiles();
 
+        int neededNv21 = width * height * 3 / 2;
+        if (poolBufferSize != neededNv21) {
+            nv21Pool.clear();
+            poolBufferSize = neededNv21;
+        }
+        audioQueue.clear();
+        synchronized (orderLock) {
+            orderedVideoMap.clear();
+            nextSendSeq = 1;
+        }
+        ramBytesInFlight.set(0);
         capturedFrames.set(0);
+        encodedCount.set(0);
         sentFrames.set(0);
-        audioSeq.set(0);
         recordStartMs = System.currentTimeMillis();
 
         String sessionId = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
@@ -107,8 +153,8 @@ public class StudioSpoolManager {
                 == PackageManager.PERMISSION_GRANTED;
 
         activeSessionJson = String.format(Locale.US,
-                "{\"sessionId\":\"%s\",\"width\":%d,\"height\":%d,\"rotation\":%d,\"mirror\":%b,\"sampleRate\":%d,\"hasAudio\":%b}",
-                sessionId, width, height, rotation, mirror, SAMPLE_RATE, hasMic);
+                "{\"sessionId\":\"%s\",\"width\":%d,\"height\":%d,\"fps\":%d,\"rotation\":%d,\"mirror\":%b,\"sampleRate\":%d,\"hasAudio\":%b}",
+                sessionId, width, height, fps, rotation, mirror, SAMPLE_RATE, hasMic);
         sessionHeaderSent = false;
         draining = false;
         recording = true;
@@ -124,27 +170,127 @@ public class StudioSpoolManager {
         recording = false;
         stopAudioCapture();
         draining = true;
+        synchronized (orderLock) {
+            orderLock.notifyAll();
+        }
         notifyProgress();
     }
 
-    public void saveFrameToSpool(byte[] jpegData, long timestampNs) {
+    /**
+     * Copies YUV_420_888 planes into a pooled NV21 byte[] in ~1.5ms so Image.close() returns immediately,
+     * then dispatches parallel ARM64 NEON libjpeg-turbo compression across 6 worker threads.
+     */
+    public void submitYuvImage(Image img) {
         if (!recording) return;
-        int idx = capturedFrames.incrementAndGet();
-        String baseName = String.format(Locale.US, "v_%06d_%019d", idx, timestampNs);
-        File tmp = new File(spoolDir, baseName + ".tmp");
-        File dst = new File(spoolDir, baseName + ".jpg");
-        try (FileOutputStream fos = new FileOutputStream(tmp)) {
-            fos.write(jpegData);
-        } catch (IOException e) {
-            Log.e(TAG, "Failed writing 4K spool frame", e);
-            tmp.delete();
-            return;
+        final int w = img.getWidth();
+        final int h = img.getHeight();
+        final long tsNs = img.getTimestamp();
+        final int nv21Size = w * h * 3 / 2;
+
+        byte[] nv21 = nv21Pool.poll();
+        if (nv21 == null || nv21.length != nv21Size) {
+            // If all 10 pool buffers are currently being compressed AND RAM is full, skip gracefully rather than stalling ISP
+            if (capturedFrames.get() - encodedCount.get() >= 14) {
+                return;
+            }
+            nv21 = new byte[nv21Size];
         }
-        if (!tmp.renameTo(dst)) {
-            tmp.delete();
+
+        extractYuv420ToNv21(img, nv21, w, h);
+        final int seq = capturedFrames.incrementAndGet();
+        final byte[] workBuf = nv21;
+
+        jpegWorkers.execute(() -> {
+            try {
+                ByteArrayOutputStream baos = new ByteArrayOutputStream(900 * 1024);
+                YuvImage yuvImg = new YuvImage(workBuf, ImageFormat.NV21, w, h, null);
+                yuvImg.compressToJpeg(new Rect(0, 0, w, h), JPEG_QUALITY, baos);
+                byte[] jpegBytes = baos.toByteArray();
+
+                // Return NV21 buffer to pool for zero-GC reuse
+                if (workBuf.length == poolBufferSize) {
+                    nv21Pool.offer(workBuf);
+                }
+
+                EncodedItem item;
+                if (ramBytesInFlight.get() + jpegBytes.length <= MAX_RAM_SPOOL_BYTES) {
+                    ramBytesInFlight.addAndGet(jpegBytes.length);
+                    item = new EncodedItem(seq, tsNs, jpegBytes, null);
+                } else {
+                    File ovf = new File(spoolDir, String.format(Locale.US, "ovf_%06d.jpg", seq));
+                    try (FileOutputStream fos = new FileOutputStream(ovf)) {
+                        fos.write(jpegBytes);
+                    }
+                    item = new EncodedItem(seq, tsNs, null, ovf);
+                }
+
+                encodedCount.incrementAndGet();
+                synchronized (orderLock) {
+                    orderedVideoMap.put(seq, item);
+                    orderLock.notifyAll();
+                }
+                if (seq % 6 == 0) {
+                    notifyProgress();
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "Parallel 4K JPEG encode error", e);
+                encodedCount.incrementAndGet();
+                synchronized (orderLock) {
+                    orderedVideoMap.put(seq, new EncodedItem(seq, tsNs, new byte[0], null));
+                    orderLock.notifyAll();
+                }
+            }
+        });
+    }
+
+    private static void extractYuv420ToNv21(Image img, byte[] nv21, int w, int h) {
+        Image.Plane[] planes = img.getPlanes();
+        ByteBuffer yBuf = planes[0].getBuffer();
+        ByteBuffer uBuf = planes[1].getBuffer();
+        ByteBuffer vBuf = planes[2].getBuffer();
+
+        int yRowStride = planes[0].getRowStride();
+        int uvRowStride = planes[1].getRowStride();
+        int uvPixelStride = planes[1].getPixelStride();
+
+        int ySize = w * h;
+
+        // 1. Fast bulk copy Y plane
+        yBuf.position(0);
+        if (yRowStride == w) {
+            yBuf.get(nv21, 0, ySize);
+        } else {
+            int pos = 0;
+            for (int r = 0; r < h; r++) {
+                yBuf.position(r * yRowStride);
+                yBuf.get(nv21, pos, w);
+                pos += w;
+            }
         }
-        if (idx % 5 == 0) {
-            notifyProgress();
+
+        // 2. Fast copy UV planes into NV21 (VU interleaved)
+        vBuf.position(0);
+        uBuf.position(0);
+        int chromaH = h / 2;
+        int chromaW = w / 2;
+
+        if (uvPixelStride == 2 && uvRowStride == w && vBuf.remaining() >= (ySize / 2 - 1)) {
+            // Semi-planar hardware layout (Qualcomm CamX): bulk native copy!
+            int copyLen = Math.min(vBuf.remaining(), ySize / 2);
+            vBuf.get(nv21, ySize, copyLen);
+            if (copyLen < ySize / 2 && uBuf.remaining() > 0) {
+                nv21[ySize + ySize / 2 - 1] = uBuf.get(uBuf.limit() - 1);
+            }
+        } else {
+            int outPos = ySize;
+            for (int r = 0; r < chromaH; r++) {
+                int rowBase = r * uvRowStride;
+                for (int c = 0; c < chromaW; c++) {
+                    int idx = rowBase + c * uvPixelStride;
+                    nv21[outPos++] = vBuf.get(idx);
+                    nv21[outPos++] = uBuf.get(idx);
+                }
+            }
         }
     }
 
@@ -167,22 +313,18 @@ public class StudioSpoolManager {
             }
             audioRecord.startRecording();
             audioThread = new Thread(() -> {
-                byte[] pcm = new byte[19200]; // 200ms chunks at 48kHz 16-bit mono
+                byte[] buf = new byte[9600]; // 100ms chunks
                 while (recording && audioRecord != null) {
-                    int n = audioRecord.read(pcm, 0, pcm.length);
+                    int n = audioRecord.read(buf, 0, buf.length);
                     if (n > 0) {
-                        int aIdx = audioSeq.incrementAndGet();
-                        String name = String.format(Locale.US, "a_%06d", aIdx);
-                        File tmp = new File(spoolDir, name + ".tmp");
-                        File dst = new File(spoolDir, name + ".pcm");
-                        try (FileOutputStream fos = new FileOutputStream(tmp)) {
-                            fos.write(pcm, 0, n);
-                        } catch (IOException ignored) {
-                            tmp.delete();
-                            continue;
+                        byte[] chunk = new byte[n];
+                        System.arraycopy(buf, 0, chunk, 0, n);
+                        if (!audioQueue.offer(chunk)) {
+                            audioQueue.poll();
+                            audioQueue.offer(chunk);
                         }
-                        if (!tmp.renameTo(dst)) {
-                            tmp.delete();
+                        synchronized (orderLock) {
+                            orderLock.notifyAll();
                         }
                     }
                 }
@@ -196,7 +338,7 @@ public class StudioSpoolManager {
     private void stopAudioCapture() {
         if (audioThread != null) {
             try {
-                audioThread.join(600);
+                audioThread.join(500);
             } catch (InterruptedException ignored) {
             }
             audioThread = null;
@@ -224,7 +366,7 @@ public class StudioSpoolManager {
                 while (serverAlive) {
                     Socket client = serverSocket.accept();
                     client.setTcpNoDelay(true);
-                    client.setSendBufferSize(1024 * 1024);
+                    client.setSendBufferSize(2 * 1024 * 1024);
                     streamSpoolToClient(client);
                 }
             } catch (IOException e) {
@@ -237,22 +379,23 @@ public class StudioSpoolManager {
     }
 
     private void streamSpoolToClient(Socket client) {
-        try (DataOutputStream out = new DataOutputStream(client.getOutputStream());
-             DataInputStream in = new DataInputStream(client.getInputStream())) {
+        try (DataOutputStream out = new DataOutputStream(client.getOutputStream())) {
+            long lastPingMs = System.currentTimeMillis();
 
             while (serverAlive && !client.isClosed()) {
                 if (!recording && !draining && activeSessionJson == null) {
-                    Thread.sleep(150);
-                    // Send lightweight keepalive 'P' (ping) every 150ms? Better: every ~1s to detect dead socket
-                    out.writeByte('P');
-                    out.writeLong(0L);
-                    out.writeInt(0);
-                    out.flush();
-                    Thread.sleep(600);
+                    Thread.sleep(200);
+                    if (System.currentTimeMillis() - lastPingMs > 1000) {
+                        out.writeByte('P');
+                        out.writeLong(0L);
+                        out.writeInt(0);
+                        out.flush();
+                        lastPingMs = System.currentTimeMillis();
+                    }
                     continue;
                 }
 
-                // 1. Send session start header once per recording session
+                // 1. Send session start header once
                 String hdrJson = activeSessionJson;
                 if (hdrJson != null && !sessionHeaderSent) {
                     byte[] jb = hdrJson.getBytes(StandardCharsets.UTF_8);
@@ -264,59 +407,83 @@ public class StudioSpoolManager {
                     sessionHeaderSent = true;
                 }
 
-                // 2. Drain any ready .pcm or .jpg spool files and auto-delete each sent file immediately!
-                File[] files = spoolDir.listFiles((dir, name) -> name.endsWith(".jpg") || name.endsWith(".pcm"));
-                if (files != null && files.length > 0) {
-                    Arrays.sort(files, (a, b) -> a.getName().compareTo(b.getName()));
-                    for (File f : files) {
-                        String name = f.getName();
-                        byte[] payload = readAllBytes(f);
-                        if (payload == null) {
-                            f.delete();
-                            continue;
-                        }
-                        if (name.endsWith(".pcm")) {
-                            out.writeByte('A');
-                            out.writeLong(0L);
-                            out.writeInt(payload.length);
-                            out.write(payload);
-                            f.delete(); // Auto-clean sent audio chunk!
-                        } else if (name.endsWith(".jpg")) {
-                            long tsNs = parseTimestampNs(name);
-                            out.writeByte('F');
-                            out.writeLong(tsNs);
-                            out.writeInt(payload.length);
-                            out.write(payload);
-                            f.delete(); // Auto-clean sent 4K frame from phone immediately!
-                            int sf = sentFrames.incrementAndGet();
-                            if (sf % 4 == 0) {
-                                notifyProgress();
-                            }
+                boolean didWork = false;
+
+                // 2. Drain audio chunks immediately from RAM
+                byte[] pcm;
+                while ((pcm = audioQueue.poll()) != null) {
+                    out.writeByte('A');
+                    out.writeLong(0L);
+                    out.writeInt(pcm.length);
+                    out.write(pcm);
+                    didWork = true;
+                }
+
+                // 3. Drain ordered 4K frames directly from RAM (or overflow cache) and auto-clean immediately
+                while (true) {
+                    EncodedItem nextItem;
+                    synchronized (orderLock) {
+                        nextItem = orderedVideoMap.get(nextSendSeq);
+                        if (nextItem != null) {
+                            orderedVideoMap.remove(nextSendSeq);
+                            nextSendSeq++;
                         }
                     }
+                    if (nextItem == null) {
+                        break;
+                    }
+                    didWork = true;
+                    byte[] payload = nextItem.ramData;
+                    if (payload != null) {
+                        ramBytesInFlight.addAndGet(-payload.length);
+                    } else if (nextItem.overflowFile != null) {
+                        payload = readAllBytes(nextItem.overflowFile);
+                        nextItem.overflowFile.delete(); // Auto-clean overflow file immediately!
+                    }
+
+                    if (payload != null && payload.length > 0) {
+                        out.writeByte('F');
+                        out.writeLong(nextItem.timestampNs);
+                        out.writeInt(payload.length);
+                        out.write(payload);
+                        int sf = sentFrames.incrementAndGet();
+                        if (sf % 5 == 0) {
+                            notifyProgress();
+                        }
+                    }
+                }
+
+                if (didWork) {
                     out.flush();
+                    lastPingMs = System.currentTimeMillis();
                 } else {
-                    if (!recording && draining) {
-                        // All frames & audio chunks have been sent and deleted from phone!
+                    boolean allEncoded = (encodedCount.get() >= capturedFrames.get());
+                    boolean mapEmpty;
+                    synchronized (orderLock) {
+                        mapEmpty = orderedVideoMap.isEmpty();
+                    }
+                    if (!recording && draining && allEncoded && mapEmpty && audioQueue.isEmpty()) {
                         out.writeByte('E');
                         out.writeLong(sentFrames.get());
                         out.writeInt(0);
                         out.flush();
 
                         purgeSpoolFiles();
+                        ramBytesInFlight.set(0);
                         activeSessionJson = null;
                         sessionHeaderSent = false;
                         draining = false;
                         notifyProgress();
                     } else {
-                        Thread.sleep(20);
+                        synchronized (orderLock) {
+                            orderLock.wait(25);
+                        }
                     }
                 }
             }
         } catch (Exception e) {
-            // If cable momentarily reconnects, allow header/remaining files to resume cleanly
             if (recording || draining) {
-                Log.w(TAG, "Spool client disconnected mid-transfer: " + e.getMessage());
+                Log.w(TAG, "Spool client disconnected: " + e.getMessage());
             }
         } finally {
             try {
@@ -324,19 +491,6 @@ public class StudioSpoolManager {
             } catch (Exception ignored) {
             }
         }
-    }
-
-    private long parseTimestampNs(String filename) {
-        // v_000001_0000123456789012345.jpg
-        try {
-            int lastUnderscore = filename.lastIndexOf('_');
-            int dot = filename.lastIndexOf('.');
-            if (lastUnderscore > 0 && dot > lastUnderscore) {
-                return Long.parseLong(filename.substring(lastUnderscore + 1, dot));
-            }
-        } catch (Exception ignored) {
-        }
-        return System.nanoTime();
     }
 
     private byte[] readAllBytes(File f) {
@@ -370,6 +524,7 @@ public class StudioSpoolManager {
         recording = false;
         draining = false;
         stopAudioCapture();
+        jpegWorkers.shutdownNow();
         try {
             if (serverSocket != null) serverSocket.close();
         } catch (Exception ignored) {

@@ -93,6 +93,7 @@ After=default.target
 
 [Service]
 Type=simple
+KillMode=process
 Environment=POCKETCAM_VIDEO_NR=${VIDEO_NR}
 ExecStart=/usr/bin/python3 ${ROOT_DIR}/linux/pocketcam_app.py --daemon
 Restart=always

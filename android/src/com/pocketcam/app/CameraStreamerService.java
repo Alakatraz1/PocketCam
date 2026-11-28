@@ -202,6 +202,8 @@ public class CameraStreamerService extends Service {
     private int currentHeight = 1080;
     private int studioWidth = 3840;
     private int studioHeight = 2160;
+    private int studioFps = 24;
+    private Range<Integer> studioAeFpsRange = new Range<>(24, 24);
     private int currentFps = 30;
     private float currentZoom = 1.0f;
     private float currentMaxZoom = 8.0f;
@@ -563,17 +565,14 @@ public class CameraStreamerService extends Service {
         stopEncoderOnlyInternal();
 
         closeStudioReaderInternal();
-        studioImageReader = ImageReader.newInstance(studioWidth, studioHeight, ImageFormat.JPEG, 8);
+        // Use zero-stall YUV_420_888 (0 ns ISP stall) with 14 buffers + immediate RAM handoff
+        studioImageReader = ImageReader.newInstance(studioWidth, studioHeight, ImageFormat.YUV_420_888, 14);
         studioImageReader.setOnImageAvailableListener(reader -> {
             Image img = null;
             try {
                 img = reader.acquireNextImage();
                 if (img != null && spoolManager.isRecording()) {
-                    long tsNs = img.getTimestamp();
-                    ByteBuffer buf = img.getPlanes()[0].getBuffer();
-                    byte[] jpeg = new byte[buf.remaining()];
-                    buf.get(jpeg);
-                    spoolManager.saveFrameToSpool(jpeg, tsNs);
+                    spoolManager.submitYuvImage(img);
                 }
             } catch (Exception e) {
                 Log.w(TAG, "4K ImageReader error: " + e.getMessage());
@@ -584,7 +583,7 @@ public class CameraStreamerService extends Service {
             }
         }, imageReaderHandler);
 
-        spoolManager.startRecordingSession(studioWidth, studioHeight, userRotation, userMirror);
+        spoolManager.startRecordingSession(studioWidth, studioHeight, studioFps, userRotation, userMirror);
         createCaptureSessionInternal();
         cameraHandler.removeCallbacks(recTicker);
         cameraHandler.postDelayed(recTicker, 500);
@@ -715,16 +714,17 @@ public class CameraStreamerService extends Service {
                 }
             }
 
-            // Pick highest 16:9 4K JPEG resolution supported by this lens (3840x2160 on Vivo V2303)
+            // Pick highest 16:9 4K YUV_420_888 resolution & zero-stall target FPS for this lens
             StreamConfigurationMap map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             studioWidth = 3840;
             studioHeight = 2160;
+            studioFps = 24;
             if (map != null) {
-                Size[] jpegSizes = map.getOutputSizes(ImageFormat.JPEG);
-                if (jpegSizes != null) {
+                Size[] yuvSizes = map.getOutputSizes(ImageFormat.YUV_420_888);
+                if (yuvSizes != null) {
                     boolean found3840 = false;
                     Size best169 = null;
-                    for (Size sz : jpegSizes) {
+                    for (Size sz : yuvSizes) {
                         if (sz.getWidth() == 3840 && sz.getHeight() == 2160) {
                             found3840 = true;
                             break;
@@ -739,6 +739,36 @@ public class CameraStreamerService extends Service {
                         studioWidth = best169.getWidth();
                         studioHeight = best169.getHeight();
                     }
+                    long minDurNs = map.getOutputMinFrameDuration(
+                            ImageFormat.YUV_420_888, new Size(studioWidth, studioHeight));
+                    if (minDurNs > 0) {
+                        int maxHwFps = (int) Math.round(1_000_000_000.0 / minDurNs);
+                        studioFps = (maxHwFps >= 28) ? 30 : 24;
+                    }
+                }
+            }
+
+            // Select tightest AE FPS range that locks minimum FPS >= 24 (prevents indoor shutter drop to 10-15fps!)
+            studioAeFpsRange = new Range<>(studioFps, studioFps);
+            Range<Integer>[] aeRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+            if (aeRanges != null) {
+                Range<Integer> exactMatch = null;
+                Range<Integer> highMinMatch = null;
+                for (Range<Integer> r : aeRanges) {
+                    if (r.getLower() == studioFps && r.getUpper() == studioFps) {
+                        exactMatch = r;
+                        break;
+                    }
+                    if (r.getLower() >= 24 && r.getUpper() <= 30) {
+                        highMinMatch = r;
+                    } else if (highMinMatch == null && r.getUpper() == 30 && r.getLower() >= 15) {
+                        highMinMatch = r;
+                    }
+                }
+                if (exactMatch != null) {
+                    studioAeFpsRange = exactMatch;
+                } else if (highMinMatch != null) {
+                    studioAeFpsRange = highMinMatch;
                 }
             }
 
@@ -868,20 +898,26 @@ public class CameraStreamerService extends Service {
             List<Surface> targets = new ArrayList<>();
 
             if (is4kRec) {
-                Surface jpegSurf = studioImageReader.getSurface();
-                targets.add(jpegSurf);
-                captureBuilder = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
-                captureBuilder.addTarget(jpegSurf);
+                Surface yuvSurf = studioImageReader.getSurface();
+                targets.add(yuvSurf);
+                try {
+                    captureBuilder = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+                } catch (Exception e) {
+                    captureBuilder = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                }
+                captureBuilder.addTarget(yuvSurf);
 
                 if (previewSurface != null && previewSurface.isValid()) {
                     targets.add(previewSurface);
                     captureBuilder.addTarget(previewSurface);
                 }
 
-                captureBuilder.set(CaptureRequest.JPEG_QUALITY, (byte) 95);
                 captureBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
-                captureBuilder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY);
-                captureBuilder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
+                captureBuilder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST);
+                captureBuilder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST);
+                if (studioAeFpsRange != null) {
+                    captureBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, studioAeFpsRange);
+                }
             } else {
                 targets.add(encoderInputSurface);
                 captureBuilder = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
