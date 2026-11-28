@@ -184,6 +184,8 @@ class StreamController:
         self._worker_thread = None
         self._last_usbreset_ts = 0.0
         self._last_status_pair = None
+        self._setup_done_serial = ""
+        self._prompted_usb_serial = ""
 
     def start(self):
         if self.running:
@@ -264,6 +266,25 @@ class StreamController:
             timeout=timeout,
         )
 
+    def send_phone_prompt(self):
+        """Send a polite push notification on the phone asking whether to open PocketCam."""
+        def _task():
+            try:
+                res = self._adb("devices")
+                lines = [ln.strip() for ln in res.stdout.splitlines()[1:] if ln.strip()]
+                if not lines:
+                    return
+                serial, status = lines[0].split()[:2]
+                if status == "device":
+                    self._adb(
+                        "-s", serial, "shell", "am", "broadcast",
+                        "-n", f"{ANDROID_PKG}/.UsbPromptReceiver",
+                        "-a", f"{ANDROID_PKG}.USB_CONNECTED",
+                    )
+            except Exception:
+                pass
+        threading.Thread(target=_task, daemon=True).start()
+
     def _prepare_usb_device(self) -> tuple[bool, str]:
         try:
             res = self._adb("devices")
@@ -272,6 +293,9 @@ class StreamController:
 
         lines = [ln.strip() for ln in res.stdout.splitlines()[1:] if ln.strip()]
         if not lines:
+            # Phone unplugged: reset one-shot USB prompt state so next plug-in asks politely again
+            self._setup_done_serial = ""
+            self._prompted_usb_serial = ""
             now = time.time()
             usbreset_bin = shutil.which("usbreset")
             if usbreset_bin and (now - self._last_usbreset_ts > 20.0) and shutil.which("lsusb"):
@@ -283,35 +307,45 @@ class StreamController:
             return False, "Waiting for phone on USB..."
 
         serial, status = lines[0].split()[:2]
-        if status == "unauthorized":
-            return False, "Tap 'Always allow USB debugging' on your phone screen"
         if status != "device":
+            self._setup_done_serial = ""
+            if status == "unauthorized":
+                return False, "Tap 'Always allow USB debugging' on your phone screen"
             return False, f"Phone USB state: {status}"
 
-        pkg_res = self._adb("-s", serial, "shell", "pm", "path", ANDROID_PKG)
-        if "package:" not in pkg_res.stdout:
-            if not APK_PATH.exists():
-                return False, f"Missing {APK_PATH} — run build.sh"
-            self._emit_status("installing", "Installing PocketCam onto your phone...")
-            inst = self._adb("-s", serial, "install", "--no-incremental", "-r", "-g", str(APK_PATH), timeout=30.0)
-            if inst.returncode != 0:
-                return False, f"APK install failed: {inst.stderr.strip()}"
+        # Run package/permission setup ONCE per physical USB plug-in (keeps USB idle for normal MTP/FTP use!)
+        if serial != self._setup_done_serial:
+            pkg_res = self._adb("-s", serial, "shell", "pm", "path", ANDROID_PKG)
+            if "package:" not in pkg_res.stdout:
+                if not APK_PATH.exists():
+                    return False, f"Missing {APK_PATH} — run build.sh"
+                self._emit_status("installing", "Installing PocketCam onto your phone...")
+                inst = self._adb("-s", serial, "install", "--no-incremental", "-r", "-g", str(APK_PATH), timeout=30.0)
+                if inst.returncode != 0:
+                    return False, f"APK install failed: {inst.stderr.strip()}"
 
-        self._adb("-s", serial, "shell", "pm", "grant", ANDROID_PKG, "android.permission.CAMERA")
-        self._adb("-s", serial, "shell", "pm", "grant", ANDROID_PKG, "android.permission.RECORD_AUDIO")
+            self._adb("-s", serial, "shell", "pm", "grant", ANDROID_PKG, "android.permission.CAMERA")
+            self._adb("-s", serial, "shell", "pm", "grant", ANDROID_PKG, "android.permission.RECORD_AUDIO")
+            self._adb("-s", serial, "shell", "pm", "grant", ANDROID_PKG, "android.permission.POST_NOTIFICATIONS")
+            self._setup_done_serial = serial
 
-        # Forward video, control, and 4K studio spool ports over USB
-        self._adb("-s", serial, "forward", f"tcp:{VIDEO_PORT}", f"tcp:{VIDEO_PORT}")
-        self._adb("-s", serial, "forward", f"tcp:{CONTROL_PORT}", f"tcp:{CONTROL_PORT}")
-        self._adb("-s", serial, "forward", f"tcp:{SPOOL_PORT}", f"tcp:{SPOOL_PORT}")
+        # Ensure local ADB port forwards are registered (fast local daemon check, zero USB chatter)
+        fwd_list = self._adb("forward", "--list").stdout
+        if f"tcp:{CONTROL_PORT}" not in fwd_list:
+            self._adb("-s", serial, "forward", f"tcp:{VIDEO_PORT}", f"tcp:{VIDEO_PORT}")
+            self._adb("-s", serial, "forward", f"tcp:{CONTROL_PORT}", f"tcp:{CONTROL_PORT}")
+            self._adb("-s", serial, "forward", f"tcp:{SPOOL_PORT}", f"tcp:{SPOOL_PORT}")
 
-        if not is_port_open("127.0.0.1", CONTROL_PORT, timeout=0.35) and self.auto_launch_app:
-            self._adb("-s", serial, "shell", "input", "keyevent", "KEYCODE_WAKEUP")
-            self._adb("-s", serial, "shell", "am", "start", "-n", ANDROID_ACT)
-            time.sleep(0.9)
-
-        if not is_port_open("127.0.0.1", CONTROL_PORT, timeout=0.6):
-            return False, "Starting PocketCam on phone..."
+        # If PocketCam isn't open on the phone, send ONE push notification per USB plug-in — NEVER force-open!
+        if not is_port_open("127.0.0.1", CONTROL_PORT, timeout=0.35):
+            if serial != self._prompted_usb_serial:
+                self._prompted_usb_serial = serial
+                self._adb(
+                    "-s", serial, "shell", "am", "broadcast",
+                    "-n", f"{ANDROID_PKG}/.UsbPromptReceiver",
+                    "-a", f"{ANDROID_PKG}.USB_CONNECTED",
+                )
+            return False, "USB Connected — tap 'Start Webcam' notification on phone (or use normal USB/FTP)"
 
         return True, serial
 
@@ -728,13 +762,8 @@ class StreamController:
 
             if not self.phone_state.get("streaming", True):
                 self._stop_ffmpeg()
-                now = time.time()
-                if self.mode == "usb" and usb_serial and (now - last_wake_ts > 4.0):
-                    last_wake_ts = now
-                    self._adb("-s", usb_serial, "shell", "input", "keyevent", "KEYCODE_WAKEUP")
-                    self._adb("-s", usb_serial, "shell", "am", "start", "-n", ANDROID_ACT)
                 self.send_command("RESTART")
-                self._emit_status("waiting", "Waking phone camera...")
+                self._emit_status("waiting", "Camera paused on phone (unlock or tap PocketCam on phone)...")
                 time.sleep(1.2)
                 continue
 
@@ -878,7 +907,11 @@ def run_gui():
     hdr.pack_start(title_box, True, True, 0)
 
     btn_preview = Gtk.Button(label="Preview Viewfinder")
+    btn_notify = Gtk.Button(label="Notify Phone")
+    btn_notify.set_tooltip_text("Send 'Start Webcam?' push notification to USB-connected phone")
+    btn_notify.connect("clicked", lambda _b: ctrl.send_phone_prompt())
     hdr.pack_end(btn_preview, False, False, 0)
+    hdr.pack_end(btn_notify, False, False, 0)
     vbox.pack_start(hdr, False, False, 0)
 
     # Synced Mode Switcher (Webcam vs 4K Studio)

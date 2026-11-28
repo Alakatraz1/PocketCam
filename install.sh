@@ -78,8 +78,8 @@ if "${ADB}" get-state >/dev/null 2>&1; then
   "${ADB}" install --no-incremental -r -g "${BIN_DIR}/PocketCam.apk"
   "${ADB}" shell pm grant com.pocketcam.app android.permission.CAMERA || true
   "${ADB}" shell pm grant com.pocketcam.app android.permission.RECORD_AUDIO || true
-  "${ADB}" shell am start -n com.pocketcam.app/.MainActivity >/dev/null 2>&1 || true
-  echo "PocketCam installed and launched on your Android phone!"
+  "${ADB}" shell pm grant com.pocketcam.app android.permission.POST_NOTIFICATIONS || true
+  echo "PocketCam installed on your Android phone!"
 else
   echo "No authorized phone detected yet — PocketCam will auto-install bin/PocketCam.apk as soon as you plug in USB and tap 'Allow USB debugging'!"
 fi

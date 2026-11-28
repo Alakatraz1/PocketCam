@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.pocketcam.app"
-    android:versionCode="2"
-    android:versionName="2.0.0">
+    android:versionCode="3"
+    android:versionName="2.1.0">
 
     <uses-sdk
         android:minSdkVersion="29"
@@ -49,6 +49,16 @@
             android:enabled="true"
             android:exported="false"
             android:foregroundServiceType="camera|microphone" />
+
+        <receiver
+            android:name=".UsbPromptReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.pocketcam.app.USB_CONNECTED" />
+                <action android:name="com.pocketcam.app.DISMISS_PROMPT" />
+            </intent-filter>
+        </receiver>
 
     </application>
 </manifest>

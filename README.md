@@ -40,7 +40,7 @@ flowchart LR
 ## Key Features
 
 - **Zero-Drop Persistent Virtual Webcam (`pocketcam_bridge.c`):** Keeps `/dev/video10` open continuously at `1920×1080` `YUV420`. Switching between Front and Rear cameras, rotating `0° / 90° / 180° / 270°`, or even unplugging the USB cable mid-meeting **never crashes or disconnects** your browser or video call.
-- **True Plug-and-Play USB Background Service (`systemd --user`):** Once installed, simply plug your phone into USB — Linux automatically forwards ports, wakes/starts `PocketCam` on your phone, and feeds `PocketCam Webcam` within ~2 seconds.
+- **Non-Intrusive USB Push Notification Prompt (`systemd --user` + `UsbPromptReceiver`):** Plugging your phone into USB **never force-opens the app** over your MTP/FTP/charging session — instead, your phone receives a clean **"PC Connected — Use as Webcam?"** push notification (`Start Webcam` / `Not Now`). Tap **Start Webcam** when you want to stream, or swipe it away for normal USB use.
 - **Two-Way Synced Controls (Phone Touchscreen ↔ Linux GTK3 App):**
   - Switch **Webcam (1080p Live)** ↔ **4K Studio Capture** on your phone, and the Linux desktop app switches modes automatically (and vice-versa).
   - Control **Rear / Front Lens**, **Smooth 1.0x–10.0x Zoom**, **Rotation (`0°`, `90°`, `180°`, `270°`)**, **Horizontal Mirror**, **Flashlight (Torch)**, and **OLED Black Screen Dimmer** (drops phone screen to pure black `0.01` brightness to save battery and prevent heat on long calls).
@@ -114,7 +114,7 @@ cd PocketCam
 ## How to Use PocketCam
 
 ### Mode 1: Daily Plug-and-Play Webcam (`1080p` / `720p` @ 30 fps)
-1. **Plug your phone into USB.** Within ~2 seconds, the phone badge turns green: **`LIVE WEBCAM • 1920x1080 30fps`**.
+1. **Plug your phone into USB.** Your phone displays a **"PC Connected — Use as Webcam?"** push notification — tap **`Start Webcam`** (or open **PocketCam** from your app drawer anytime; swipe away **`Not Now`** if you just want normal USB charging/file transfer). Within ~1 second of opening, the badge turns green: **`LIVE WEBCAM • 1920x1080 30fps`**.
 2. Open **OBS Studio, Google Meet, Zoom, Discord, Teams, or Chrome** and choose **`PocketCam Webcam`** as your camera.
 3. **Adjust controls from either side:**
    - Tap **Rear / Front**, **Rot `0°/90°/180°/270°`**, **Mirror**, **Torch**, **Zoom (`1x–10x`)**, or **OLED Dim** directly on your phone screen — OR open the **PocketCam** app from your Linux Applications menu (or run `~/.local/bin/pocketcam`) to control everything from your desktop and click **Preview Viewfinder**.

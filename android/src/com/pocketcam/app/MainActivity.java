@@ -81,9 +81,24 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
         }
     };
 
+    private void dismissUsbPromptNotification() {
+        android.app.NotificationManager nm =
+                (android.app.NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) {
+            nm.cancel(UsbPromptReceiver.PROMPT_NOTIF_ID);
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        dismissUsbPromptNotification();
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        dismissUsbPromptNotification();
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true);
