@@ -118,7 +118,7 @@ public class CameraStreamerService extends Service {
         public int astroBurstSize = 2;
         public int astroIntervalSec = 0;
         public int astroDurationMin = 240;
-        public String astroAutoStopMode = "clock";
+        public String astroAutoStopMode = "dawn";
         public String astroStopAtTime = "05:15";
         public boolean astroAutoStopDawn = true;
         public long astroRemainingSec = -1L;
@@ -526,7 +526,7 @@ public class CameraStreamerService extends Service {
         cameraHandler.post(() -> {
             if (astroManager == null) return;
             AstroCaptureManager.AstroConfig cfg = astroManager.getConfig();
-            if ("clock".equals(mode) || "timer".equals(mode) || "frames".equals(mode) || "manual".equals(mode)) {
+            if ("dawn".equals(mode) || "clock".equals(mode) || "timer".equals(mode) || "frames".equals(mode) || "manual".equals(mode)) {
                 cfg.autoStopMode = mode;
             }
             if (stopAtTime != null && stopAtTime.matches("^([01]?\\d|2[0-3]):[0-5]\\d$")) {
@@ -538,7 +538,7 @@ public class CameraStreamerService extends Service {
                 cfg.durationMin = durationMin;
                 cfg.durationSec = 0;
             }
-            cfg.autoStopDawn = autoStopDawn;
+            cfg.autoStopDawn = "dawn".equals(mode) || autoStopDawn;
             cfg.clampTo(astroManager.getCapabilities());
             broadcastState();
         });

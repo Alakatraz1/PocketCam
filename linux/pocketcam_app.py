@@ -237,7 +237,7 @@ class StreamController:
             "astroBurstSize": 2,
             "astroIntervalSec": 0,
             "astroDurationMin": 240,
-            "astroAutoStopMode": "clock",
+            "astroAutoStopMode": "dawn",
             "astroStopAtTime": "05:15",
             "astroAutoStopDawn": True,
             "astroRemainingSec": -1,
@@ -1032,7 +1032,9 @@ class StreamController:
                 temp_c = self.phone_state.get("astroTempC", 30.0)
                 tgt_s = f"/{tgt}" if tgt > 0 else ""
                 rem_txt = ""
-                if rem_s >= 0:
+                if st.get("astroAutoStopMode") == "dawn":
+                    rem_txt = " • Till Dawn (Auto Sunrise)"
+                elif rem_s >= 0:
                     rh, rem_r = divmod(rem_s, 3600)
                     rm, rs = divmod(rem_r, 60)
                     rem_txt = f" • Left {rh:02d}:{rm:02d}:{rs:02d}"
@@ -1361,17 +1363,19 @@ def run_gui():
 
     a_grid.attach(Gtk.Label(label="Auto-Stop:", xalign=0), 0, 4, 1, 1)
     combo_autostop = Gtk.ComboBoxText()
+    combo_autostop.append("dawn", "Till Dawn (Auto Sunrise)")
     combo_autostop.append("clock", "Stop at Clock Time")
     combo_autostop.append("timer", "Stop after Duration")
     combo_autostop.append("frames", "Stop after Frames")
     combo_autostop.append("manual", "Manual Stop")
-    combo_autostop.set_active_id("clock")
+    combo_autostop.set_active_id("dawn")
     a_grid.attach(combo_autostop, 1, 4, 1, 1)
 
     a_grid.attach(Gtk.Label(label="Stop Clock (24h):", xalign=0), 2, 4, 1, 1)
     entry_stop_time = Gtk.Entry()
     entry_stop_time.set_text("05:15")
     entry_stop_time.set_width_chars(6)
+    entry_stop_time.set_sensitive(False)
     entry_stop_time.set_tooltip_text("24h stop time (e.g. 05:15 = 5:15 AM next morning)")
     a_grid.attach(entry_stop_time, 3, 4, 1, 1)
     astro_box.pack_start(a_grid, False, False, 0)
@@ -1571,7 +1575,7 @@ def run_gui():
             "durationMin": int(spin_astro_dur.get_value()),
             "burstSize": int(spin_astro_burst.get_value()),
             "intervalSec": int(spin_astro_interval.get_value()),
-            "autoStopMode": combo_autostop.get_active_id() or "clock",
+            "autoStopMode": combo_autostop.get_active_id() or "dawn",
             "stopAtTime": entry_stop_time.get_text().strip() or "05:15",
             "autoStopDawn": chk_astro_dawn.get_active(),
             "keepRaw": not chk_astro_autoclean.get_active(),
@@ -1755,7 +1759,9 @@ def run_gui():
                 spin_astro_dur.set_value(int(st.get("astroDurationMin", 240)))
                 spin_astro_burst.set_value(int(st.get("astroBurstSize", 2)))
                 spin_astro_interval.set_value(int(st.get("astroIntervalSec", 0)))
-                combo_autostop.set_active_id(st.get("astroAutoStopMode", "clock"))
+                as_mode = st.get("astroAutoStopMode", "dawn")
+                combo_autostop.set_active_id(as_mode)
+                entry_stop_time.set_sensitive(as_mode == "clock")
                 stop_t = st.get("astroStopAtTime", "05:15")
                 if not entry_stop_time.has_focus() and stop_t:
                     entry_stop_time.set_text(stop_t)
@@ -1771,7 +1777,9 @@ def run_gui():
                 if astro_act:
                     mm, ss = divmod(int(st.get("astroElapsedSec", 0)), 60)
                     rem_s = int(st.get("astroRemainingSec", -1))
-                    if rem_s >= 0:
+                    if as_mode == "dawn":
+                        btn_astro_start.set_label(f"■ Stop ({mm:02d}:{ss:02d} • Till Dawn)")
+                    elif rem_s >= 0:
                         rh, rr = divmod(rem_s, 3600)
                         rm, rs = divmod(rr, 60)
                         btn_astro_start.set_label(f"■ Stop ({mm:02d}:{ss:02d} • Left {rh:02d}:{rm:02d}:{rs:02d})")

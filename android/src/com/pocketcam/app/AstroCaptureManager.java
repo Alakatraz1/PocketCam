@@ -116,7 +116,7 @@ public class AstroCaptureManager {
         public int intervalSec = 0;
         public int durationMin = 240;
         public int durationSec = 0; // optional exact seconds override for short timer tests
-        public String autoStopMode = "clock"; // "clock" | "timer" | "frames" | "manual"
+        public String autoStopMode = "dawn"; // "dawn" | "clock" | "timer" | "frames" | "manual"
         public String stopAtTime = "05:15";   // 24h HH:MM
         public boolean autoStopDawn = true;
         public boolean keepRaw = false;
@@ -143,8 +143,11 @@ public class AstroCaptureManager {
                 subMode = sm;
             }
             String am = obj.optString("autoStopMode", autoStopMode).toLowerCase(Locale.US);
-            if ("clock".equals(am) || "timer".equals(am) || "frames".equals(am) || "manual".equals(am)) {
+            if ("dawn".equals(am) || "clock".equals(am) || "timer".equals(am) || "frames".equals(am) || "manual".equals(am)) {
                 autoStopMode = am;
+                if ("dawn".equals(am)) {
+                    autoStopDawn = true;
+                }
             }
             if (obj.has("stopAtTime")) {
                 String st = obj.optString("stopAtTime", stopAtTime).trim();
@@ -238,6 +241,8 @@ public class AstroCaptureManager {
     private volatile long sessionStartMs = 0L;
     private volatile long sessionDeadlineMs = 0L;
     private int consecutiveDawnFrames = 0;
+    private double nightSkyBaseline = -1.0;
+    private volatile double lastSkyPct = 0.0;
     private final Runnable deadlineStopRunnable = () -> {
         if (active && !capturingDarks && !stopRequested) {
             Log.i(TAG, "Auto-stop sleep clock/timer reached — ending Astro session cleanly.");
@@ -508,6 +513,8 @@ public class AstroCaptureManager {
         this.stopRequested = false;
         this.thermalCooling = false;
         this.consecutiveDawnFrames = 0;
+        this.nightSkyBaseline = -1.0;
+        this.lastSkyPct = 0.0;
         this.sessionStartMs = System.currentTimeMillis();
         this.sessionDeadlineMs = 0L;
         this.currentBurstIdx = 0;
@@ -518,6 +525,22 @@ public class AstroCaptureManager {
         );
         if (darks) {
             this.activeTotalTarget = Math.max(3, darkCountOverride > 0 ? darkCountOverride : config.darkCount);
+        } else if ("dawn".equals(config.autoStopMode)) {
+            // Shoot continuously until adaptive sunrise/dawn detection triggers, with a 07:30 AM failsafe ceiling
+            this.activeTotalTarget = 0;
+            Calendar cal = Calendar.getInstance();
+            int curHour = cal.get(Calendar.HOUR_OF_DAY);
+            int curMin = cal.get(Calendar.MINUTE);
+            if (curHour >= 18 || (curHour < 7) || (curHour == 7 && curMin < 30)) {
+                if (curHour >= 18) cal.add(Calendar.DAY_OF_MONTH, 1);
+                cal.set(Calendar.HOUR_OF_DAY, 7);
+                cal.set(Calendar.MINUTE, 30);
+                cal.set(Calendar.SECOND, 0);
+                cal.set(Calendar.MILLISECOND, 0);
+                this.sessionDeadlineMs = cal.getTimeInMillis();
+            } else {
+                this.sessionDeadlineMs = this.sessionStartMs + 12L * 3600_000L;
+            }
         } else if ("clock".equals(config.autoStopMode)) {
             this.activeTotalTarget = 0;
             try {
@@ -737,6 +760,9 @@ public class AstroCaptureManager {
                     if (capturingDarks) {
                         statusMsg = String.format(Locale.US, "Dark frame %d/%d • Temp %.1f°C",
                                 done, activeTotalTarget, lastBatteryTempC);
+                    } else if ("dawn".equals(config.autoStopMode)) {
+                        statusMsg = String.format(Locale.US, "Astro #%d • Till Dawn (Sky %.0f%%) • %.1f°C",
+                                done, lastSkyPct, lastBatteryTempC);
                     } else if (activeTotalTarget > 0) {
                         statusMsg = String.format(Locale.US, "Astro frame %d/%d • Temp %.1f°C",
                                 done, activeTotalTarget, lastBatteryTempC);
@@ -817,6 +843,7 @@ public class AstroCaptureManager {
             int h = img.getHeight();
             Log.i(TAG, "onImageAvailable ts=" + ts + " fmt=" + img.getFormat() + " " + w + "x" + h);
             byte[] payload;
+            double normSky = 0.0;
 
             if (img.getFormat() == ImageFormat.RAW_SENSOR) {
                 Image.Plane p = img.getPlanes()[0];
@@ -833,22 +860,6 @@ public class AstroCaptureManager {
                         buf.get(payload, r * rowBytes, rowBytes);
                     }
                 }
-            } else {
-                byte[] nv21 = new byte[w * h * 3 / 2];
-                StudioSpoolManager.extractYuv420ToNv21(img, nv21, w, h);
-                ByteArrayOutputStream baos = new ByteArrayOutputStream(1500 * 1024);
-                YuvImage yuvImg = new YuvImage(nv21, ImageFormat.NV21, w, h, null);
-                yuvImg.compressToJpeg(new Rect(0, 0, w, h), 98, baos);
-                payload = baos.toByteArray();
-            }
-
-            pendingImages.put(ts, new PendingImage(payload, w, h));
-            tryPairAndDispatch(ts);
-            pruneStalePending();
-
-            // Dawn Brightness Guard: auto-stop cleanly when morning sky approaches saturation
-            if (!capturingDarks && config.autoStopDawn && img.getFormat() == ImageFormat.RAW_SENSOR
-                    && clampedExpNsForSession >= 2_000_000_000L && capturedCount.get() >= 10) {
                 long sum = 0;
                 int samples = 0;
                 int step = Math.max(2, payload.length / 512) & ~1;
@@ -858,14 +869,58 @@ public class AstroCaptureManager {
                     samples++;
                 }
                 double avg = samples > 0 ? (double) sum / samples : 0.0;
-                if (avg > 0.72 * caps.whiteLevel) {
-                    consecutiveDawnFrames++;
-                    if (consecutiveDawnFrames >= 3) {
-                        Log.i(TAG, "Morning dawn sky brightness detected — auto-stopping Astro session.");
-                        stopCapture(false);
+                double bl0 = caps.blackLevelPattern[0];
+                double denom = Math.max(1.0, caps.whiteLevel - bl0);
+                normSky = Math.max(0.0, Math.min(1.0, (avg - bl0) / denom));
+            } else {
+                byte[] nv21 = new byte[w * h * 3 / 2];
+                StudioSpoolManager.extractYuv420ToNv21(img, nv21, w, h);
+                long sum = 0;
+                int yLen = w * h;
+                int step = Math.max(1, yLen / 512);
+                int samples = 0;
+                for (int i = 0; i < yLen; i += step) {
+                    sum += (nv21[i] & 0xFF);
+                    samples++;
+                }
+                normSky = samples > 0 ? Math.max(0.0, Math.min(1.0, ((double) sum / samples) / 255.0)) : 0.0;
+
+                ByteArrayOutputStream baos = new ByteArrayOutputStream(1500 * 1024);
+                YuvImage yuvImg = new YuvImage(nv21, ImageFormat.NV21, w, h, null);
+                yuvImg.compressToJpeg(new Rect(0, 0, w, h), 98, baos);
+                payload = baos.toByteArray();
+            }
+
+            lastSkyPct = Math.max(0.0, Math.min(100.0, normSky * 100.0));
+
+            pendingImages.put(ts, new PendingImage(payload, w, h));
+            tryPairAndDispatch(ts);
+            pruneStalePending();
+
+            // Adaptive Sunrise / Dawn Brightness Detector (tracks night baseline, resists brief flashes)
+            if (!capturingDarks && (config.autoStopDawn || "dawn".equals(config.autoStopMode))) {
+                int cNow = capturedCount.get();
+                if (cNow <= 5) {
+                    if (nightSkyBaseline < 0.0) {
+                        nightSkyBaseline = normSky;
+                    } else if (normSky < nightSkyBaseline) {
+                        nightSkyBaseline = nightSkyBaseline * 0.7 + normSky * 0.3;
                     }
-                } else {
-                    consecutiveDawnFrames = 0;
+                }
+                if (clampedExpNsForSession >= 1_500_000_000L && cNow >= 8) {
+                    double base = Math.max(0.02, nightSkyBaseline >= 0.0 ? nightSkyBaseline : 0.12);
+                    double thresh = Math.min(0.65, Math.max(0.36, base * 2.5 + 0.16));
+                    if (normSky > thresh || normSky > 0.68) {
+                        consecutiveDawnFrames++;
+                        if (consecutiveDawnFrames >= 5) {
+                            Log.i(TAG, String.format(Locale.US,
+                                    "Sunrise / dawn twilight detected (sky=%.0f%%, base=%.0f%%) — auto-stopping!",
+                                    lastSkyPct, base * 100.0));
+                            stopCapture(false);
+                        }
+                    } else {
+                        consecutiveDawnFrames = 0;
+                    }
                 }
             }
         } catch (Exception e) {

@@ -65,7 +65,7 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
     private Button btnFocusAssist;
     private Button btnBatteryUnrestrict;
     private Button btnAstroStart;
-    private String lastClockMode = "clock";
+    private String lastClockMode = "dawn";
     private String lastStopAtTime = "05:15";
     private int lastDurMin = 240;
     private boolean lastAutoDawn = true;
@@ -424,7 +424,7 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
         btnAstroDarks.setOnClickListener(v -> {
             if (service != null) service.startAstroCapture(true, 10);
         });
-        btnAstroClock = makeActionButton("Clock 05:15", "#0F766E");
+        btnAstroClock = makeActionButton("🌅 Dawn", "#0F766E");
         btnAstroClock.setOnClickListener(v -> showAutoStopClockDialog());
         btnFocusAssist = makeActionButton("Focus 4x", "#1E293B");
         btnFocusAssist.setOnClickListener(v -> {
@@ -612,19 +612,22 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
 
     private void showAutoStopClockDialog() {
         String[] options = new String[]{
-                "Set Stop Clock Time (Current: " + lastStopAtTime + ")...",
-                "Stop after 30 minutes",
-                "Stop after 1 hour",
-                "Stop after 2 hours",
-                "Stop after 4 hours",
-                "Stop after Frame Count",
-                "Manual Stop (No Timer)"
+                "🌅 Till Dawn (Auto Sunrise Detect)",
+                "⏰ Set Stop Clock Time (Current: " + lastStopAtTime + ")...",
+                "⏱ Stop after 30 minutes",
+                "⏱ Stop after 1 hour",
+                "⏱ Stop after 2 hours",
+                "⏱ Stop after 4 hours",
+                "🎞 Stop after Frame Count",
+                "∞ Manual Stop (No Timer)"
         };
         new AlertDialog.Builder(this)
-                .setTitle("Auto-Stop Sleep Clock")
+                .setTitle("Auto-Stop Sleep Timer")
                 .setItems(options, (dlg, which) -> {
                     if (service == null) return;
                     if (which == 0) {
+                        service.setAstroAutoStop("dawn", lastStopAtTime, -1, true);
+                    } else if (which == 1) {
                         int hh = 5;
                         int mm = 15;
                         try {
@@ -637,15 +640,15 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
                             String t = String.format(Locale.US, "%02d:%02d", hourOfDay, minute);
                             service.setAstroAutoStop("clock", t, -1, lastAutoDawn);
                         }, hh, mm, false).show();
-                    } else if (which == 1) {
-                        service.setAstroAutoStop("timer", lastStopAtTime, 30, lastAutoDawn);
                     } else if (which == 2) {
-                        service.setAstroAutoStop("timer", lastStopAtTime, 60, lastAutoDawn);
+                        service.setAstroAutoStop("timer", lastStopAtTime, 30, lastAutoDawn);
                     } else if (which == 3) {
-                        service.setAstroAutoStop("timer", lastStopAtTime, 120, lastAutoDawn);
+                        service.setAstroAutoStop("timer", lastStopAtTime, 60, lastAutoDawn);
                     } else if (which == 4) {
-                        service.setAstroAutoStop("timer", lastStopAtTime, 240, lastAutoDawn);
+                        service.setAstroAutoStop("timer", lastStopAtTime, 120, lastAutoDawn);
                     } else if (which == 5) {
+                        service.setAstroAutoStop("timer", lastStopAtTime, 240, lastAutoDawn);
+                    } else if (which == 6) {
                         service.setAstroAutoStop("frames", lastStopAtTime, -1, lastAutoDawn);
                     } else {
                         service.setAstroAutoStop("manual", lastStopAtTime, -1, lastAutoDawn);
@@ -706,7 +709,9 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
                 lastAutoDawn = st.astroAutoStopDawn;
 
                 String clockLabel;
-                if ("clock".equals(lastClockMode)) {
+                if ("dawn".equals(lastClockMode)) {
+                    clockLabel = "🌅 Dawn";
+                } else if ("clock".equals(lastClockMode)) {
                     clockLabel = "⏰ " + lastStopAtTime;
                 } else if ("timer".equals(lastClockMode)) {
                     clockLabel = (lastDurMin >= 60 && lastDurMin % 60 == 0)
@@ -759,7 +764,8 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
                     statusBadge.setBackground(makePill("#0284C7", 20));
                     astroInfoText.setText(String.format(Locale.US,
                             "Auto-Stop: %s%s • Focus=%.2f %s",
-                            clockLabel, st.astroAutoStopDawn ? " + Dawn Guard" : "",
+                            "dawn".equals(lastClockMode) ? "Till Dawn (Auto Sunrise)" : clockLabel,
+                            (!"dawn".equals(lastClockMode) && st.astroAutoStopDawn) ? " + Dawn Guard" : "",
                             st.astroFocusDist,
                             st.astroFocusDist <= 0.01f ? "(Infinity ∞)" : "(Manual)"));
                     btnAstroStart.setText("★  START ASTRO SESSION (SLEEP MODE)");
