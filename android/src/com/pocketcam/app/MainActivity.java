@@ -2,6 +2,8 @@ package com.pocketcam.app;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.TimePickerDialog;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -59,9 +61,14 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
     private TextView astroTierText;
     private TextView astroInfoText;
     private Button btnAstroDarks;
+    private Button btnAstroClock;
     private Button btnFocusAssist;
     private Button btnBatteryUnrestrict;
     private Button btnAstroStart;
+    private String lastClockMode = "clock";
+    private String lastStopAtTime = "05:15";
+    private int lastDurMin = 240;
+    private boolean lastAutoDawn = true;
 
     private Button btnFlip;
     private Button btnRotate;
@@ -417,6 +424,8 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
         btnAstroDarks.setOnClickListener(v -> {
             if (service != null) service.startAstroCapture(true, 10);
         });
+        btnAstroClock = makeActionButton("Clock 05:15", "#0F766E");
+        btnAstroClock.setOnClickListener(v -> showAutoStopClockDialog());
         btnFocusAssist = makeActionButton("Focus 4x", "#1E293B");
         btnFocusAssist.setOnClickListener(v -> {
             if (service != null) service.toggleFocusAssist();
@@ -425,6 +434,7 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
         btnBatteryUnrestrict.setOnClickListener(v -> openBatteryOptimizationSettings());
 
         addWeighted(astroToolRow, btnAstroDarks);
+        addWeighted(astroToolRow, btnAstroClock);
         addWeighted(astroToolRow, btnFocusAssist);
         addWeighted(astroToolRow, btnBatteryUnrestrict);
         astroCard.addView(astroToolRow, atrLp);
@@ -600,6 +610,50 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
         }
     }
 
+    private void showAutoStopClockDialog() {
+        String[] options = new String[]{
+                "Set Stop Clock Time (Current: " + lastStopAtTime + ")...",
+                "Stop after 30 minutes",
+                "Stop after 1 hour",
+                "Stop after 2 hours",
+                "Stop after 4 hours",
+                "Stop after Frame Count",
+                "Manual Stop (No Timer)"
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("Auto-Stop Sleep Clock")
+                .setItems(options, (dlg, which) -> {
+                    if (service == null) return;
+                    if (which == 0) {
+                        int hh = 5;
+                        int mm = 15;
+                        try {
+                            String[] parts = lastStopAtTime.split(":");
+                            hh = Integer.parseInt(parts[0]);
+                            mm = Integer.parseInt(parts[1]);
+                        } catch (Exception ignored) {
+                        }
+                        new TimePickerDialog(this, (picker, hourOfDay, minute) -> {
+                            String t = String.format(Locale.US, "%02d:%02d", hourOfDay, minute);
+                            service.setAstroAutoStop("clock", t, -1, lastAutoDawn);
+                        }, hh, mm, false).show();
+                    } else if (which == 1) {
+                        service.setAstroAutoStop("timer", lastStopAtTime, 30, lastAutoDawn);
+                    } else if (which == 2) {
+                        service.setAstroAutoStop("timer", lastStopAtTime, 60, lastAutoDawn);
+                    } else if (which == 3) {
+                        service.setAstroAutoStop("timer", lastStopAtTime, 120, lastAutoDawn);
+                    } else if (which == 4) {
+                        service.setAstroAutoStop("timer", lastStopAtTime, 240, lastAutoDawn);
+                    } else if (which == 5) {
+                        service.setAstroAutoStop("frames", lastStopAtTime, -1, lastAutoDawn);
+                    } else {
+                        service.setAstroAutoStop("manual", lastStopAtTime, -1, lastAutoDawn);
+                    }
+                })
+                .show();
+    }
+
     private void configurePreviewTransform(int viewW, int viewH) {
         if (textureView == null || viewW == 0 || viewH == 0) return;
         float bufW = lastStreamH;
@@ -646,6 +700,25 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
             prevAstroActive = st.astroActive;
 
             if (isAstroMode) {
+                lastClockMode = st.astroAutoStopMode != null ? st.astroAutoStopMode : "clock";
+                lastStopAtTime = st.astroStopAtTime != null ? st.astroStopAtTime : "05:15";
+                lastDurMin = st.astroDurationMin;
+                lastAutoDawn = st.astroAutoStopDawn;
+
+                String clockLabel;
+                if ("clock".equals(lastClockMode)) {
+                    clockLabel = "⏰ " + lastStopAtTime;
+                } else if ("timer".equals(lastClockMode)) {
+                    clockLabel = (lastDurMin >= 60 && lastDurMin % 60 == 0)
+                            ? ("⏱ " + (lastDurMin / 60) + "h")
+                            : ("⏱ " + lastDurMin + "m");
+                } else if ("frames".equals(lastClockMode)) {
+                    clockLabel = "🎞 " + st.astroTargetFrames + "f";
+                } else {
+                    clockLabel = "∞ Manual";
+                }
+                btnAstroClock.setText(clockLabel);
+
                 String tierTag = (st.astroTier == 1)
                         ? String.format(Locale.US, "TIER 1: RAW BAYER %dx%d (%s) • NPF %.1fs",
                                 st.rawWidth, st.rawHeight, st.cfa, st.npfRecSec)
@@ -664,12 +737,20 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
                             st.astroCapturingDarks ? "DARKS" : "ASTRO",
                             tgtStr, mm, ss, st.astroTempC));
                     statusBadge.setBackground(makePill(st.astroThermalCool ? "#D97706" : "#0284C7", 20));
+                    String leftInfo = "";
+                    if (st.astroRemainingSec >= 0) {
+                        long lh = st.astroRemainingSec / 3600L;
+                        long lm = (st.astroRemainingSec % 3600L) / 60L;
+                        long ls = st.astroRemainingSec % 60L;
+                        leftInfo = String.format(Locale.US, " • Left %02d:%02d:%02d", lh, lm, ls);
+                    }
                     astroInfoText.setText(String.format(Locale.US,
-                            "%s • Sent to PC: %d • Phone storage: 0 MB",
-                            st.astroStatusMsg, st.astroSent));
+                            "%s%s • Sent: %d • Phone: 0 MB",
+                            st.astroStatusMsg, leftInfo, st.astroSent));
                     btnAstroStart.setText("■  STOP & PROCESS ON LAPTOP");
                     btnAstroStart.setBackground(makePill("#B91C1C", 24));
                     btnAstroDarks.setEnabled(false);
+                    btnAstroClock.setEnabled(false);
                     btnFocusAssist.setEnabled(false);
                 } else {
                     statusBadge.setText(String.format(Locale.US,
@@ -677,12 +758,14 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
                             st.astroSubMode.toUpperCase(Locale.US), st.astroExpMs / 1000.0, st.astroIso));
                     statusBadge.setBackground(makePill("#0284C7", 20));
                     astroInfoText.setText(String.format(Locale.US,
-                            "%s • Focus=%.2f %s",
-                            st.astroStatusMsg, st.astroFocusDist,
+                            "Auto-Stop: %s%s • Focus=%.2f %s",
+                            clockLabel, st.astroAutoStopDawn ? " + Dawn Guard" : "",
+                            st.astroFocusDist,
                             st.astroFocusDist <= 0.01f ? "(Infinity ∞)" : "(Manual)"));
                     btnAstroStart.setText("★  START ASTRO SESSION (SLEEP MODE)");
                     btnAstroStart.setBackground(makePill("#0284C7", 24));
                     btnAstroDarks.setEnabled(true);
+                    btnAstroClock.setEnabled(true);
                     btnFocusAssist.setEnabled(true);
                 }
                 btnFocusAssist.setBackground(makePill(st.focusAssist ? "#0284C7" : "#1E293B", 12));

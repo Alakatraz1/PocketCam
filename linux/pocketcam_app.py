@@ -237,6 +237,10 @@ class StreamController:
             "astroBurstSize": 2,
             "astroIntervalSec": 0,
             "astroDurationMin": 240,
+            "astroAutoStopMode": "clock",
+            "astroStopAtTime": "05:15",
+            "astroAutoStopDawn": True,
+            "astroRemainingSec": -1,
             "astroKeepRaw": False,
             "astroStarTrails": True,
             "astroPsfSharpen": True,
@@ -1024,11 +1028,17 @@ class StreamController:
                 cap = self.phone_state.get("astroCaptured", 0)
                 snt = self.phone_state.get("astroSent", 0)
                 tgt = self.phone_state.get("astroTargetFrames", 0)
+                rem_s = int(self.phone_state.get("astroRemainingSec", -1))
                 temp_c = self.phone_state.get("astroTempC", 30.0)
                 tgt_s = f"/{tgt}" if tgt > 0 else ""
+                rem_txt = ""
+                if rem_s >= 0:
+                    rh, rem_r = divmod(rem_s, 3600)
+                    rm, rs = divmod(rem_r, 60)
+                    rem_txt = f" • Left {rh:02d}:{rm:02d}:{rs:02d}"
                 self._emit_status(
                     "astro_rec",
-                    f"ASTRO CAPTURE • {conn_label} • Frame {cap}{tgt_s} (Sent {snt}) • {temp_c:.1f}°C • Phone 0 MB"
+                    f"ASTRO CAPTURE • {conn_label} • Frame {cap}{tgt_s} (Sent {snt}){rem_txt} • {temp_c:.1f}°C • Phone 0 MB"
                 )
                 time.sleep(0.5)
                 continue
@@ -1348,15 +1358,34 @@ def run_gui():
     spin_astro_interval = Gtk.SpinButton.new_with_range(0, 120, 1)
     spin_astro_interval.set_value(0)
     a_grid.attach(spin_astro_interval, 3, 3, 1, 1)
+
+    a_grid.attach(Gtk.Label(label="Auto-Stop:", xalign=0), 0, 4, 1, 1)
+    combo_autostop = Gtk.ComboBoxText()
+    combo_autostop.append("clock", "Stop at Clock Time")
+    combo_autostop.append("timer", "Stop after Duration")
+    combo_autostop.append("frames", "Stop after Frames")
+    combo_autostop.append("manual", "Manual Stop")
+    combo_autostop.set_active_id("clock")
+    a_grid.attach(combo_autostop, 1, 4, 1, 1)
+
+    a_grid.attach(Gtk.Label(label="Stop Clock (24h):", xalign=0), 2, 4, 1, 1)
+    entry_stop_time = Gtk.Entry()
+    entry_stop_time.set_text("05:15")
+    entry_stop_time.set_width_chars(6)
+    entry_stop_time.set_tooltip_text("24h stop time (e.g. 05:15 = 5:15 AM next morning)")
+    a_grid.attach(entry_stop_time, 3, 4, 1, 1)
     astro_box.pack_start(a_grid, False, False, 0)
 
     a_opts = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-    chk_astro_autoclean = Gtk.CheckButton(label="Auto-clean raw frames")
+    chk_astro_dawn = Gtk.CheckButton(label="Dawn Stop")
+    chk_astro_dawn.set_active(True)
+    chk_astro_autoclean = Gtk.CheckButton(label="Auto-clean raw")
     chk_astro_autoclean.set_active(True)
     chk_astro_trails = Gtk.CheckButton(label="Star-Trails")
     chk_astro_trails.set_active(True)
     chk_astro_psf = Gtk.CheckButton(label="PSF Sharpen")
     chk_astro_psf.set_active(True)
+    a_opts.pack_start(chk_astro_dawn, False, False, 0)
     a_opts.pack_start(chk_astro_autoclean, True, True, 0)
     a_opts.pack_start(chk_astro_trails, False, False, 0)
     a_opts.pack_start(chk_astro_psf, False, False, 0)
@@ -1542,6 +1571,9 @@ def run_gui():
             "durationMin": int(spin_astro_dur.get_value()),
             "burstSize": int(spin_astro_burst.get_value()),
             "intervalSec": int(spin_astro_interval.get_value()),
+            "autoStopMode": combo_autostop.get_active_id() or "clock",
+            "stopAtTime": entry_stop_time.get_text().strip() or "05:15",
+            "autoStopDawn": chk_astro_dawn.get_active(),
             "keepRaw": not chk_astro_autoclean.get_active(),
             "starTrails": chk_astro_trails.get_active(),
             "psfSharpen": chk_astro_psf.get_active(),
@@ -1557,6 +1589,9 @@ def run_gui():
         (spin_astro_dur, "value-changed"),
         (spin_astro_burst, "value-changed"),
         (spin_astro_interval, "value-changed"),
+        (combo_autostop, "changed"),
+        (entry_stop_time, "activate"),
+        (chk_astro_dawn, "toggled"),
         (chk_astro_autoclean, "toggled"),
         (chk_astro_trails, "toggled"),
         (chk_astro_psf, "toggled"),
@@ -1720,6 +1755,11 @@ def run_gui():
                 spin_astro_dur.set_value(int(st.get("astroDurationMin", 240)))
                 spin_astro_burst.set_value(int(st.get("astroBurstSize", 2)))
                 spin_astro_interval.set_value(int(st.get("astroIntervalSec", 0)))
+                combo_autostop.set_active_id(st.get("astroAutoStopMode", "clock"))
+                stop_t = st.get("astroStopAtTime", "05:15")
+                if not entry_stop_time.has_focus() and stop_t:
+                    entry_stop_time.set_text(stop_t)
+                chk_astro_dawn.set_active(bool(st.get("astroAutoStopDawn", True)))
                 chk_astro_autoclean.set_active(not bool(st.get("astroKeepRaw", False)))
                 chk_astro_trails.set_active(bool(st.get("astroStarTrails", True)))
                 chk_astro_psf.set_active(bool(st.get("astroPsfSharpen", True)))
@@ -1730,7 +1770,13 @@ def run_gui():
                 btn_focus_assist.set_sensitive(not astro_act)
                 if astro_act:
                     mm, ss = divmod(int(st.get("astroElapsedSec", 0)), 60)
-                    btn_astro_start.set_label(f"■ Stop & Process ({mm:02d}:{ss:02d})")
+                    rem_s = int(st.get("astroRemainingSec", -1))
+                    if rem_s >= 0:
+                        rh, rr = divmod(rem_s, 3600)
+                        rm, rs = divmod(rr, 60)
+                        btn_astro_start.set_label(f"■ Stop ({mm:02d}:{ss:02d} • Left {rh:02d}:{rm:02d}:{rs:02d})")
+                    else:
+                        btn_astro_start.set_label(f"■ Stop & Process ({mm:02d}:{ss:02d})")
                 else:
                     btn_astro_start.set_label("★ Start Astro Session (Sleep Mode)")
 

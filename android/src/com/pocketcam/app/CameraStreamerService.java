@@ -118,6 +118,10 @@ public class CameraStreamerService extends Service {
         public int astroBurstSize = 2;
         public int astroIntervalSec = 0;
         public int astroDurationMin = 240;
+        public String astroAutoStopMode = "clock";
+        public String astroStopAtTime = "05:15";
+        public boolean astroAutoStopDawn = true;
+        public long astroRemainingSec = -1L;
         public boolean astroKeepRaw = false;
         public boolean astroStarTrails = true;
         public boolean astroPsfSharpen = true;
@@ -515,6 +519,28 @@ public class CameraStreamerService extends Service {
                 }
                 startAstroCaptureInternal(false, 0);
             }
+        });
+    }
+
+    public void setAstroAutoStop(String mode, String stopAtTime, int durationMin, boolean autoStopDawn) {
+        cameraHandler.post(() -> {
+            if (astroManager == null) return;
+            AstroCaptureManager.AstroConfig cfg = astroManager.getConfig();
+            if ("clock".equals(mode) || "timer".equals(mode) || "frames".equals(mode) || "manual".equals(mode)) {
+                cfg.autoStopMode = mode;
+            }
+            if (stopAtTime != null && stopAtTime.matches("^([01]?\\d|2[0-3]):[0-5]\\d$")) {
+                String[] hm = stopAtTime.split(":");
+                cfg.stopAtTime = String.format(Locale.US, "%02d:%02d",
+                        Integer.parseInt(hm[0]), Integer.parseInt(hm[1]));
+            }
+            if (durationMin >= 0) {
+                cfg.durationMin = durationMin;
+                cfg.durationSec = 0;
+            }
+            cfg.autoStopDawn = autoStopDawn;
+            cfg.clampTo(astroManager.getCapabilities());
+            broadcastState();
         });
     }
 
@@ -1607,6 +1633,10 @@ public class CameraStreamerService extends Service {
             st.astroBurstSize = cfg.burstSize;
             st.astroIntervalSec = cfg.intervalSec;
             st.astroDurationMin = cfg.durationMin;
+            st.astroAutoStopMode = cfg.autoStopMode;
+            st.astroStopAtTime = cfg.stopAtTime;
+            st.astroAutoStopDawn = cfg.autoStopDawn;
+            st.astroRemainingSec = astroManager.getRemainingSeconds();
             st.astroKeepRaw = cfg.keepRaw;
             st.astroStarTrails = cfg.starTrails;
             st.astroPsfSharpen = cfg.psfSharpen;
@@ -1671,6 +1701,10 @@ public class CameraStreamerService extends Service {
             o.put("astroBurstSize", st.astroBurstSize);
             o.put("astroIntervalSec", st.astroIntervalSec);
             o.put("astroDurationMin", st.astroDurationMin);
+            o.put("astroAutoStopMode", st.astroAutoStopMode);
+            o.put("astroStopAtTime", st.astroStopAtTime);
+            o.put("astroAutoStopDawn", st.astroAutoStopDawn);
+            o.put("astroRemainingSec", st.astroRemainingSec);
             o.put("astroKeepRaw", st.astroKeepRaw);
             o.put("astroStarTrails", st.astroStarTrails);
             o.put("astroPsfSharpen", st.astroPsfSharpen);

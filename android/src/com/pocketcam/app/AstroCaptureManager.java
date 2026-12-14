@@ -42,6 +42,7 @@ import java.io.FileOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.Calendar;
 import java.util.Date;
 import java.util.Iterator;
 import java.util.Locale;
@@ -114,6 +115,10 @@ public class AstroCaptureManager {
         public int burstSize = 2;
         public int intervalSec = 0;
         public int durationMin = 240;
+        public int durationSec = 0; // optional exact seconds override for short timer tests
+        public String autoStopMode = "clock"; // "clock" | "timer" | "frames" | "manual"
+        public String stopAtTime = "05:15";   // 24h HH:MM
+        public boolean autoStopDawn = true;
         public boolean keepRaw = false;
         public boolean starTrails = true;
         public boolean psfSharpen = true;
@@ -127,6 +132,7 @@ public class AstroCaptureManager {
             burstSize = Math.max(1, Math.min(8, burstSize));
             intervalSec = Math.max(0, Math.min(120, intervalSec));
             durationMin = Math.max(0, Math.min(720, durationMin));
+            durationSec = Math.max(0, Math.min(43200, durationSec));
             darkCount = Math.max(3, Math.min(30, darkCount));
         }
 
@@ -136,6 +142,19 @@ public class AstroCaptureManager {
             if ("overnight".equals(sm) || "photo".equals(sm) || "timelapse".equals(sm)) {
                 subMode = sm;
             }
+            String am = obj.optString("autoStopMode", autoStopMode).toLowerCase(Locale.US);
+            if ("clock".equals(am) || "timer".equals(am) || "frames".equals(am) || "manual".equals(am)) {
+                autoStopMode = am;
+            }
+            if (obj.has("stopAtTime")) {
+                String st = obj.optString("stopAtTime", stopAtTime).trim();
+                if (st.matches("^([01]?\\d|2[0-3]):[0-5]\\d$")) {
+                    String[] hm = st.split(":");
+                    stopAtTime = String.format(Locale.US, "%02d:%02d",
+                            Integer.parseInt(hm[0]), Integer.parseInt(hm[1]));
+                }
+            }
+            if (obj.has("autoStopDawn")) autoStopDawn = obj.optBoolean("autoStopDawn", autoStopDawn);
             if (obj.has("iso")) iso = obj.optInt("iso", iso);
             if (obj.has("exposureMs")) exposureMs = obj.optInt("exposureMs", exposureMs);
             if (obj.has("focusDist")) focusDist = (float) obj.optDouble("focusDist", focusDist);
@@ -143,6 +162,7 @@ public class AstroCaptureManager {
             if (obj.has("burstSize")) burstSize = obj.optInt("burstSize", burstSize);
             if (obj.has("intervalSec")) intervalSec = obj.optInt("intervalSec", intervalSec);
             if (obj.has("durationMin")) durationMin = obj.optInt("durationMin", durationMin);
+            if (obj.has("durationSec")) durationSec = obj.optInt("durationSec", durationSec);
             if (obj.has("keepRaw")) keepRaw = obj.optBoolean("keepRaw", keepRaw);
             if (obj.has("starTrails")) starTrails = obj.optBoolean("starTrails", starTrails);
             if (obj.has("psfSharpen")) psfSharpen = obj.optBoolean("psfSharpen", psfSharpen);
@@ -216,6 +236,14 @@ public class AstroCaptureManager {
     private volatile String statusMsg = "Astro sensor idle";
 
     private volatile long sessionStartMs = 0L;
+    private volatile long sessionDeadlineMs = 0L;
+    private int consecutiveDawnFrames = 0;
+    private final Runnable deadlineStopRunnable = () -> {
+        if (active && !capturingDarks && !stopRequested) {
+            Log.i(TAG, "Auto-stop sleep clock/timer reached — ending Astro session cleanly.");
+            stopCapture(false);
+        }
+    };
     private final AtomicInteger capturedCount = new AtomicInteger(0);
     private int activeTotalTarget = 0;
     private int currentBurstIdx = 0;
@@ -282,6 +310,11 @@ public class AstroCaptureManager {
     public long getElapsedSeconds() {
         if (!active) return 0L;
         return Math.max(0L, (System.currentTimeMillis() - sessionStartMs) / 1000L);
+    }
+
+    public long getRemainingSeconds() {
+        if (!active || capturingDarks || sessionDeadlineMs <= 0L) return -1L;
+        return Math.max(0L, (sessionDeadlineMs - System.currentTimeMillis()) / 1000L);
     }
 
     public Surface getReaderSurface() {
@@ -474,16 +507,44 @@ public class AstroCaptureManager {
         this.capturingDarks = darks;
         this.stopRequested = false;
         this.thermalCooling = false;
+        this.consecutiveDawnFrames = 0;
         this.sessionStartMs = System.currentTimeMillis();
+        this.sessionDeadlineMs = 0L;
         this.currentBurstIdx = 0;
         this.currentBurstGroup = 1;
         this.clampedExpNsForSession = Math.min(
                 caps.effectiveMaxExpNs(),
                 Math.max(caps.expMinNs, config.exposureMs * 1_000_000L)
         );
-        this.activeTotalTarget = darks
-                ? Math.max(3, darkCountOverride > 0 ? darkCountOverride : config.darkCount)
-                : ("photo".equals(config.subMode) ? Math.max(1, config.targetFrames) : config.targetFrames);
+        if (darks) {
+            this.activeTotalTarget = Math.max(3, darkCountOverride > 0 ? darkCountOverride : config.darkCount);
+        } else if ("clock".equals(config.autoStopMode)) {
+            this.activeTotalTarget = 0;
+            try {
+                String[] hm = config.stopAtTime.split(":");
+                Calendar cal = Calendar.getInstance();
+                cal.set(Calendar.HOUR_OF_DAY, Integer.parseInt(hm[0]));
+                cal.set(Calendar.MINUTE, Integer.parseInt(hm[1]));
+                cal.set(Calendar.SECOND, 0);
+                cal.set(Calendar.MILLISECOND, 0);
+                if (cal.getTimeInMillis() <= this.sessionStartMs + 30_000L) {
+                    cal.add(Calendar.DAY_OF_MONTH, 1);
+                }
+                this.sessionDeadlineMs = cal.getTimeInMillis();
+            } catch (Exception e) {
+                this.sessionDeadlineMs = this.sessionStartMs + Math.max(1, config.durationMin) * 60_000L;
+            }
+        } else if ("timer".equals(config.autoStopMode)) {
+            this.activeTotalTarget = 0;
+            long durMs = (config.durationSec > 0)
+                    ? (config.durationSec * 1000L)
+                    : (Math.max(1, config.durationMin) * 60_000L);
+            this.sessionDeadlineMs = this.sessionStartMs + durMs;
+        } else if ("frames".equals(config.autoStopMode)) {
+            this.activeTotalTarget = Math.max(1, config.targetFrames);
+        } else {
+            this.activeTotalTarget = 0;
+        }
 
         this.active = true;
         refreshBatteryTemp();
@@ -514,6 +575,10 @@ public class AstroCaptureManager {
             hdr.put("burstSize", config.burstSize);
             hdr.put("intervalSec", config.intervalSec);
             hdr.put("durationMin", config.durationMin);
+            hdr.put("autoStopMode", config.autoStopMode);
+            hdr.put("stopAtTime", config.stopAtTime);
+            hdr.put("autoStopDawn", config.autoStopDawn);
+            hdr.put("sessionDeadlineMs", sessionDeadlineMs);
             hdr.put("keepRaw", config.keepRaw);
             hdr.put("starTrails", config.starTrails);
             hdr.put("psfSharpen", config.psfSharpen);
@@ -536,6 +601,11 @@ public class AstroCaptureManager {
         this.activeSession = session;
         this.cameraHandler = handler;
         if (!active || stopRequested) return;
+        handler.removeCallbacks(deadlineStopRunnable);
+        if (!capturingDarks && sessionDeadlineMs > 0L) {
+            long remMs = Math.max(250L, sessionDeadlineMs - System.currentTimeMillis());
+            handler.postDelayed(deadlineStopRunnable, remMs);
+        }
         scheduleNextCapture(150);
     }
 
@@ -544,6 +614,9 @@ public class AstroCaptureManager {
         if (drainingSession) return;
         stopRequested = true;
         drainingSession = true;
+        if (cameraHandler != null) {
+            cameraHandler.removeCallbacks(deadlineStopRunnable);
+        }
         if (byUser && activeSession != null) {
             try {
                 activeSession.abortCaptures();
@@ -591,12 +664,9 @@ public class AstroCaptureManager {
             stopCapture(false);
             return;
         }
-        if (!capturingDarks && config.durationMin > 0 && !"photo".equals(config.subMode)) {
-            long elapsedMin = (System.currentTimeMillis() - sessionStartMs) / 60000L;
-            if (elapsedMin >= config.durationMin) {
-                stopCapture(false);
-                return;
-            }
+        if (!capturingDarks && sessionDeadlineMs > 0L && System.currentTimeMillis() >= sessionDeadlineMs) {
+            stopCapture(false);
+            return;
         }
 
         refreshBatteryTemp();
@@ -663,12 +733,22 @@ public class AstroCaptureManager {
                     tryPairAndDispatch(ts);
 
                     int done = capturedCount.incrementAndGet();
+                    long remSec = getRemainingSeconds();
                     if (capturingDarks) {
                         statusMsg = String.format(Locale.US, "Dark frame %d/%d • Temp %.1f°C",
                                 done, activeTotalTarget, lastBatteryTempC);
                     } else if (activeTotalTarget > 0) {
                         statusMsg = String.format(Locale.US, "Astro frame %d/%d • Temp %.1f°C",
                                 done, activeTotalTarget, lastBatteryTempC);
+                    } else if (remSec >= 0L) {
+                        long rh = remSec / 3600L;
+                        long rm = (remSec % 3600L) / 60L;
+                        long rs = remSec % 60L;
+                        String leftStr = rh > 0
+                                ? String.format(Locale.US, "%dh%02dm left", rh, rm)
+                                : String.format(Locale.US, "%dm%02ds left", rm, rs);
+                        statusMsg = String.format(Locale.US, "Astro #%d • %s • %.1f°C",
+                                done, leftStr, lastBatteryTempC);
                     } else {
                         statusMsg = String.format(Locale.US, "Astro frame %d (%s) • Temp %.1f°C",
                                 done, config.subMode, lastBatteryTempC);
@@ -765,6 +845,29 @@ public class AstroCaptureManager {
             pendingImages.put(ts, new PendingImage(payload, w, h));
             tryPairAndDispatch(ts);
             pruneStalePending();
+
+            // Dawn Brightness Guard: auto-stop cleanly when morning sky approaches saturation
+            if (!capturingDarks && config.autoStopDawn && img.getFormat() == ImageFormat.RAW_SENSOR
+                    && clampedExpNsForSession >= 2_000_000_000L && capturedCount.get() >= 10) {
+                long sum = 0;
+                int samples = 0;
+                int step = Math.max(2, payload.length / 512) & ~1;
+                for (int i = 0; i + 1 < payload.length; i += step) {
+                    int val = (payload[i] & 0xFF) | ((payload[i + 1] & 0xFF) << 8);
+                    sum += val;
+                    samples++;
+                }
+                double avg = samples > 0 ? (double) sum / samples : 0.0;
+                if (avg > 0.72 * caps.whiteLevel) {
+                    consecutiveDawnFrames++;
+                    if (consecutiveDawnFrames >= 3) {
+                        Log.i(TAG, "Morning dawn sky brightness detected — auto-stopping Astro session.");
+                        stopCapture(false);
+                    }
+                } else {
+                    consecutiveDawnFrames = 0;
+                }
+            }
         } catch (Exception e) {
             Log.e(TAG, "Error reading astro frame", e);
         } finally {
