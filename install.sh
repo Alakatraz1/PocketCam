@@ -1,13 +1,47 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+INSTALL_ASTRO=1
+VENV_ONLY=0
+for arg in "$@"; do
+  case "$arg" in
+    --no-astro) INSTALL_ASTRO=0 ;;
+    --venv-only) VENV_ONLY=1 ;;
+  esac
+done
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${ROOT_DIR}/bin"
 VIDEO_NR="${POCKETCAM_VIDEO_NR:-10}"
 VIDEO_DEV="/dev/video${VIDEO_NR}"
 
-mkdir -p "${ROOT_DIR}/videos"
+mkdir -p "${ROOT_DIR}/videos" "${ROOT_DIR}/videos/astro"
+
+setup_astro_venv() {
+  if [[ "${INSTALL_ASTRO}" -ne 1 ]]; then
+    return 0
+  fi
+  local venv_dir="${ROOT_DIR}/.venv"
+  local venv_py="${venv_dir}/bin/python3"
+  if [[ ! -x "${venv_py}" ]]; then
+    echo "Creating isolated Python environment for Astrophotography (${venv_dir})..."
+    python3 -m venv "${venv_dir}"
+  fi
+  if ! "${venv_py}" -c "import numpy, scipy, cv2, PIL, tifffile" >/dev/null 2>&1; then
+    echo "Installing scientific Astrophotography packages (numpy, scipy, opencv-python-headless, Pillow, tifffile)..."
+    "${venv_py}" -m pip install --upgrade pip -q
+    "${venv_py}" -m pip install -q numpy scipy opencv-python-headless Pillow tifffile
+  fi
+  echo "Astro Python environment ready: $("${venv_py}" -c 'import numpy, scipy, cv2; print(f"numpy={numpy.__version__}, scipy={scipy.__version__}, cv2={cv2.__version__}")')"
+}
+
+if [[ "${VENV_ONLY}" -eq 1 ]]; then
+  setup_astro_venv
+  exit 0
+fi
+
 chmod +x "${ROOT_DIR}/linux/pocketcam_app.py" \
+         "${ROOT_DIR}/linux/astro_processor.py" \
          "${BIN_DIR}/adb" \
          "${BIN_DIR}/pocketcam_bridge" 2>/dev/null || true
 
@@ -47,15 +81,34 @@ if [[ "${MISSING_DEPS}" -eq 1 ]]; then
   fi
 fi
 
-echo "=== [2/5] Enabling persistent 'PocketCam Webcam' (${VIDEO_DEV}) ==="
+echo "=== [2/6] Enabling persistent 'PocketCam Webcam' (${VIDEO_DEV}) & Android USB udev rules ==="
 sudo sh -c "
   if [ ! -e '${VIDEO_DEV}' ]; then
     modprobe v4l2loopback devices=1 video_nr=${VIDEO_NR} card_label='PocketCam Webcam' exclusive_caps=1
   fi
   printf 'v4l2loopback\n' > /etc/modules-load.d/pocketcam.conf
   printf 'options v4l2loopback devices=1 video_nr=${VIDEO_NR} card_label=\"PocketCam Webcam\" exclusive_caps=1\n' > /etc/modprobe.d/pocketcam.conf
+  cat <<'UDEV' > /etc/udev/rules.d/51-pocketcam-android.rules
+# Universal Android ADB USB access for PocketCam (Xiaomi, MediaTek, Vivo, Google, Samsung, OPPO, OnePlus, Qualcomm, etc.)
+SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0e8d\", MODE=\"0666\", TAG+=\"uaccess\"
+SUBSYSTEM==\"usb\", ATTR{idVendor}==\"2717\", MODE=\"0666\", TAG+=\"uaccess\"
+SUBSYSTEM==\"usb\", ATTR{idVendor}==\"2d95\", MODE=\"0666\", TAG+=\"uaccess\"
+SUBSYSTEM==\"usb\", ATTR{idVendor}==\"18d1\", MODE=\"0666\", TAG+=\"uaccess\"
+SUBSYSTEM==\"usb\", ATTR{idVendor}==\"04e8\", MODE=\"0666\", TAG+=\"uaccess\"
+SUBSYSTEM==\"usb\", ATTR{idVendor}==\"22d9\", MODE=\"0666\", TAG+=\"uaccess\"
+SUBSYSTEM==\"usb\", ATTR{idVendor}==\"2a70\", MODE=\"0666\", TAG+=\"uaccess\"
+SUBSYSTEM==\"usb\", ATTR{idVendor}==\"05c6\", MODE=\"0666\", TAG+=\"uaccess\"
+SUBSYSTEM==\"usb\", ATTR{idVendor}==\"12d1\", MODE=\"0666\", TAG+=\"uaccess\"
+SUBSYSTEM==\"usb\", ATTR{idVendor}==\"22b8\", MODE=\"0666\", TAG+=\"uaccess\"
+SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0fce\", MODE=\"0666\", TAG+=\"uaccess\"
+SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0b05\", MODE=\"0666\", TAG+=\"uaccess\"
+SUBSYSTEM==\"usb\", ATTR{idVendor}==\"19d2\", MODE=\"0666\", TAG+=\"uaccess\"
+SUBSYSTEM==\"usb\", ATTR{idVendor}==\"1004\", MODE=\"0666\", TAG+=\"uaccess\"
+SUBSYSTEM==\"usb\", ATTR{idVendor}==\"2916\", MODE=\"0666\", TAG+=\"uaccess\"
+UDEV
+  udevadm control --reload-rules && udevadm trigger --subsystem-match=usb
 "
-echo "Virtual webcam ${VIDEO_DEV} ('PocketCam Webcam') is active and configured to load on boot."
+echo "Virtual webcam ${VIDEO_DEV} ('PocketCam Webcam') and Android USB rules are active."
 
 echo "=== [3/5] Installing Desktop App & 'pocketcam' CLI Launcher ==="
 mkdir -p "${HOME}/.local/bin" "${HOME}/.local/share/applications"
@@ -73,18 +126,32 @@ Categories=AudioVideo;Video;Utility;
 StartupNotify=true
 EOF
 
-echo "=== [4/5] Installing prebuilt PocketCam.apk to Android phone (if plugged in) ==="
+echo "=== [4/6] Setting up Scientific Astrophotography Python environment ==="
+setup_astro_venv
+
+echo "=== [5/6] Installing prebuilt PocketCam.apk to Android phone (if plugged in) ==="
 if "${ADB}" get-state >/dev/null 2>&1; then
-  "${ADB}" install --no-incremental -r "${BIN_DIR}/PocketCam.apk"
-  "${ADB}" shell pm grant com.pocketcam.app android.permission.CAMERA || true
-  "${ADB}" shell pm grant com.pocketcam.app android.permission.RECORD_AUDIO || true
-  "${ADB}" shell pm grant com.pocketcam.app android.permission.POST_NOTIFICATIONS || true
-  echo "PocketCam installed on your Android phone!"
+  set +e
+  INST_OUT="$("${ADB}" install --no-incremental -r "${BIN_DIR}/PocketCam.apk" 2>&1)"
+  INST_RC=$?
+  set -e
+  if [[ "${INST_RC}" -eq 0 ]]; then
+    "${ADB}" shell pm grant com.pocketcam.app android.permission.CAMERA >/dev/null 2>&1 || true
+    "${ADB}" shell pm grant com.pocketcam.app android.permission.RECORD_AUDIO >/dev/null 2>&1 || true
+    "${ADB}" shell pm grant com.pocketcam.app android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
+    echo "PocketCam installed on your Android phone!"
+  elif echo "${INST_OUT}" | grep -q "INSTALL_FAILED_USER_RESTRICTED"; then
+    "${ADB}" push "${BIN_DIR}/PocketCam.apk" /sdcard/Download/PocketCam.apk
+    echo "Phone blocked USB APK install (OEM restriction). Pushed to /sdcard/Download/PocketCam.apk — tap it on your phone to install!"
+  else
+    echo "Warning: APK install returned: ${INST_OUT}"
+    "${ADB}" push "${BIN_DIR}/PocketCam.apk" /sdcard/Download/PocketCam.apk || true
+  fi
 else
   echo "No authorized phone detected yet — PocketCam will auto-install bin/PocketCam.apk as soon as you plug in USB and tap 'Allow USB debugging'!"
 fi
 
-echo "=== [5/5] Starting Plug-and-Play Background USB Service ==="
+echo "=== [6/6] Starting Plug-and-Play Background USB Service ==="
 mkdir -p "${HOME}/.config/systemd/user"
 cat <<EOF > "${HOME}/.config/systemd/user/pocketcam.service"
 [Unit]

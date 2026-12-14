@@ -22,6 +22,9 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 BIN_DIR = ROOT_DIR / "bin"
 DIST_DIR = ROOT_DIR / "dist"
 VIDEOS_DIR = Path(os.environ.get("POCKETCAM_VIDEOS_DIR", str(ROOT_DIR / "videos")))
+ASTRO_DIR = VIDEOS_DIR / "astro"
+VENV_PYTHON = ROOT_DIR / ".venv" / "bin" / "python3"
+ASTRO_PROCESSOR = ROOT_DIR / "linux" / "astro_processor.py"
 
 APK_PATH = (BIN_DIR / "PocketCam.apk") if (BIN_DIR / "PocketCam.apk").exists() else (DIST_DIR / "PocketCam.apk")
 BRIDGE_BIN = (BIN_DIR / "pocketcam_bridge") if (BIN_DIR / "pocketcam_bridge").exists() else (DIST_DIR / "pocketcam_bridge")
@@ -53,27 +56,54 @@ ANDROID_PKG = "com.pocketcam.app"
 ANDROID_ACT = "com.pocketcam.app/.MainActivity"
 
 
-_NVENC_CACHE = None
+_HW_ENCODER_CACHE = None
 
 
-def has_nvenc_4k() -> bool:
-    global _NVENC_CACHE
-    if _NVENC_CACHE is not None:
-        return _NVENC_CACHE
+def select_hw_encoder() -> str:
+    global _HW_ENCODER_CACHE
+    if _HW_ENCODER_CACHE is not None:
+        return _HW_ENCODER_CACHE
+    probes = [
+        ("h264_nvenc", ["-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1", "-frames:v", "1", "-c:v", "h264_nvenc", "-f", "null", "-"]),
+        ("h264_vaapi", ["-vaapi_device", "/dev/dri/renderD128", "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1", "-frames:v", "1", "-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-f", "null", "-"]),
+    ]
+    for name, args in probes:
+        try:
+            res = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error"] + args,
+                                 capture_output=True, timeout=4.0)
+            if res.returncode == 0:
+                _HW_ENCODER_CACHE = name
+                return name
+        except Exception:
+            pass
+    _HW_ENCODER_CACHE = "libx264"
+    return _HW_ENCODER_CACHE
+
+
+def find_android_adb_usb_ids() -> list[str]:
+    """Generic scan for any attached USB device exposing an Android ADB interface (class ff/42/01)."""
+    usb_ids = []
+    sys_usb = Path("/sys/bus/usb/devices")
+    if not sys_usb.exists():
+        return usb_ids
     try:
-        res = subprocess.run(
-            [
-                "ffmpeg", "-hide_banner", "-loglevel", "error",
-                "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1",
-                "-frames:v", "1", "-c:v", "h264_nvenc", "-f", "null", "-",
-            ],
-            capture_output=True,
-            timeout=4.0,
-        )
-        _NVENC_CACHE = (res.returncode == 0)
-    except Exception:
-        _NVENC_CACHE = False
-    return _NVENC_CACHE
+        for intf in sys_usb.glob("*:*"):
+            try:
+                cls = (intf / "bInterfaceClass").read_text().strip().lower()
+                sub = (intf / "bInterfaceSubClass").read_text().strip().lower()
+                pro = (intf / "bInterfaceProtocol").read_text().strip().lower()
+                if cls == "ff" and sub == "42" and pro == "01":
+                    parent = intf.parent / intf.name.split(":")[0]
+                    vid = (parent / "idVendor").read_text().strip().lower()
+                    pid = (parent / "idProduct").read_text().strip().lower()
+                    vid_pid = f"{vid}:{pid}"
+                    if vid_pid not in usb_ids:
+                        usb_ids.append(vid_pid)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return usb_ids
 
 
 def is_port_open(host: str, port: int, timeout: float = 0.3) -> bool:
@@ -140,17 +170,21 @@ def setup_v4l2_driver(persist: bool = True, interactive_gui: bool = True) -> tup
 class StreamController:
     """Manages V4L2 bridge, USB/Wi-Fi connection, live webcam decoder, AND 4K Studio spooling + mastering."""
 
-    def __init__(self, on_status_cb=None, on_phone_state_cb=None, on_studio_event_cb=None):
+    def __init__(self, on_status_cb=None, on_phone_state_cb=None, on_studio_event_cb=None, on_astro_event_cb=None):
         self.on_status_cb = on_status_cb
         self.on_phone_state_cb = on_phone_state_cb
         self.on_studio_event_cb = on_studio_event_cb
+        self.on_astro_event_cb = on_astro_event_cb
 
         VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
+        ASTRO_DIR.mkdir(parents=True, exist_ok=True)
 
         self.running = False
         self.mode = "usb"  # "usb" or "wifi"
         self.wifi_host = ""
         self.auto_launch_app = True
+        self.preferred_serial = ""
+        self.available_serials = []
 
         self.bridge_proc = None
         self.ffmpeg_proc = None
@@ -165,6 +199,7 @@ class StreamController:
             "height": 1080,
             "studioWidth": 3840,
             "studioHeight": 2160,
+            "studioFps": 24,
             "fps": 30,
             "zoom": 1.0,
             "maxZoom": 8.0,
@@ -182,6 +217,36 @@ class StreamController:
             "pending4k": 0,
             "recSec": 0,
             "wifiIp": "",
+            "deviceModel": "",
+            "astroTier": 2,
+            "rawWidth": 3840,
+            "rawHeight": 2160,
+            "cfa": "GBRG",
+            "isoMin": 100,
+            "isoMax": 3200,
+            "expMinMs": 1,
+            "expMaxMs": 300,
+            "npfRecSec": 6.0,
+            "astroActive": False,
+            "astroCapturingDarks": False,
+            "astroSubMode": "overnight",
+            "astroIso": 1600,
+            "astroExpMs": 6000,
+            "astroFocusDist": 0.0,
+            "astroTargetFrames": 150,
+            "astroBurstSize": 2,
+            "astroIntervalSec": 0,
+            "astroDurationMin": 240,
+            "astroKeepRaw": False,
+            "astroStarTrails": True,
+            "astroPsfSharpen": True,
+            "astroCaptured": 0,
+            "astroSent": 0,
+            "astroElapsedSec": 0,
+            "astroTempC": 30.0,
+            "astroThermalCool": False,
+            "focusAssist": False,
+            "astroStatusMsg": "Astro ready",
         }
 
         self.studio_status = {
@@ -190,6 +255,13 @@ class StreamController:
             "received_frames": 0,
             "last_video": "",
         }
+        self.astro_status = {
+            "phase": "idle",
+            "pct": 0,
+            "message": f"Ready — Astro outputs save to {ASTRO_DIR}",
+            "received_frames": 0,
+            "last_output": "",
+        }
 
         self._active_vf_sig = None
         self._worker_thread = None
@@ -197,6 +269,8 @@ class StreamController:
         self._last_status_pair = None
         self._setup_done_serial = ""
         self._prompted_usb_serial = ""
+        self._install_blocked_serials = {}  # serial -> message
+        self._forwarded_serial = ""
 
     def start(self):
         if self.running:
@@ -253,6 +327,26 @@ class StreamController:
         if self.on_studio_event_cb:
             self.on_studio_event_cb(dict(self.studio_status))
 
+    def _emit_astro_event(self, phase: str, message: str, pct: int = None, received_frames: int = None, last_output: str = None):
+        self.astro_status["phase"] = phase
+        self.astro_status["message"] = message
+        if pct is not None:
+            self.astro_status["pct"] = pct
+        if received_frames is not None:
+            self.astro_status["received_frames"] = received_frames
+        if last_output is not None:
+            self.astro_status["last_output"] = last_output
+        if self.on_astro_event_cb:
+            self.on_astro_event_cb(dict(self.astro_status))
+
+    def set_preferred_serial(self, serial: str):
+        if serial != self.preferred_serial:
+            self.preferred_serial = serial
+            self._close_ctrl()
+            self._close_spool()
+            self._stop_ffmpeg()
+            self._forwarded_serial = ""
+
     def _ensure_bridge(self) -> bool:
         if not os.path.exists(VIDEO_DEV):
             self._emit_status("no_v4l2", f"Virtual webcam {VIDEO_DEV} not loaded yet")
@@ -285,14 +379,16 @@ class StreamController:
                 lines = [ln.strip() for ln in res.stdout.splitlines()[1:] if ln.strip()]
                 if not lines:
                     return
-                serial, status = lines[0].split()[:2]
-                if status == "device":
-                    self._adb(
-                        "-s", serial, "shell", "am", "broadcast",
-                        "--include-stopped-packages",
-                        "-n", f"{ANDROID_PKG}/.UsbPromptReceiver",
-                        "-a", f"{ANDROID_PKG}.USB_CONNECTED",
-                    )
+                serials = [ln.split()[0] for ln in lines if len(ln.split()) >= 2 and ln.split()[1] == "device"]
+                if not serials:
+                    return
+                serial = self.preferred_serial if self.preferred_serial in serials else serials[0]
+                self._adb(
+                    "-s", serial, "shell", "am", "broadcast",
+                    "--include-stopped-packages",
+                    "-n", f"{ANDROID_PKG}/.UsbPromptReceiver",
+                    "-a", f"{ANDROID_PKG}.USB_CONNECTED",
+                )
             except Exception:
                 pass
         threading.Thread(target=_task, daemon=True).start()
@@ -305,27 +401,47 @@ class StreamController:
 
         lines = [ln.strip() for ln in res.stdout.splitlines()[1:] if ln.strip()]
         if not lines:
-            # Phone unplugged: reset one-shot USB prompt state so next plug-in asks politely again
+            # Phone unplugged: reset one-shot prompt & install-blocked caches
+            self.available_serials = []
             self._setup_done_serial = ""
             self._prompted_usb_serial = ""
+            self._forwarded_serial = ""
+            self._install_blocked_serials.clear()
             now = time.time()
             usbreset_bin = shutil.which("usbreset")
-            if usbreset_bin and (now - self._last_usbreset_ts > 20.0) and shutil.which("lsusb"):
-                lsusb = subprocess.run(["lsusb", "-d", "2d95:6003"], capture_output=True, text=True)
-                if lsusb.returncode == 0 and "2d95:6003" in lsusb.stdout:
+            if usbreset_bin and (now - self._last_usbreset_ts > 20.0):
+                for vid_pid in find_android_adb_usb_ids():
                     self._last_usbreset_ts = now
-                    subprocess.run([usbreset_bin, "2d95:6003"], capture_output=True)
+                    subprocess.run([usbreset_bin, vid_pid], capture_output=True)
                     time.sleep(1.5)
+                    break
             return False, "Waiting for phone on USB..."
 
-        serial, status = lines[0].split()[:2]
-        if status != "device":
+        parsed = [ln.split()[:2] for ln in lines if len(ln.split()) >= 2]
+        ready_serials = [s for s, st in parsed if st == "device"]
+        self.available_serials = ready_serials
+
+        if not ready_serials:
             self._setup_done_serial = ""
+            serial, status = parsed[0]
             if status == "unauthorized":
                 return False, "Tap 'Always allow USB debugging' on your phone screen"
-            return False, f"Phone USB state: {status}"
+            if "no permissions" in lines[0] or status == "no":
+                return False, (
+                    f"USB permission denied ({serial}) — switch phone USB mode to File Transfer (MTP) "
+                    "or run ./install.sh to enable udev rules"
+                )
+            return False, f"Phone USB state ({serial}): {status}"
 
-        # Run package/permission setup ONCE per physical USB plug-in (keeps USB idle for normal MTP/FTP use!)
+        serial = self.preferred_serial if self.preferred_serial in ready_serials else ready_serials[0]
+
+        # Run package/permission setup ONCE per physical USB plug-in (no tight failure loops on Xiaomi/OPPO!)
+        if serial in self._install_blocked_serials:
+            pkg_check = self._adb("-s", serial, "shell", "pm", "path", ANDROID_PKG)
+            if "package:" not in pkg_check.stdout:
+                return False, self._install_blocked_serials[serial]
+            self._install_blocked_serials.pop(serial, None)
+
         if serial != self._setup_done_serial:
             pkg_res = self._adb("-s", serial, "shell", "pm", "path", ANDROID_PKG)
             if "package:" not in pkg_res.stdout:
@@ -334,19 +450,31 @@ class StreamController:
                 self._emit_status("installing", "Installing PocketCam onto your phone...")
                 inst = self._adb("-s", serial, "install", "--no-incremental", "-r", str(APK_PATH), timeout=30.0)
                 if inst.returncode != 0:
-                    return False, f"APK install failed: {inst.stderr.strip()}"
+                    err_txt = (inst.stderr or inst.stdout or "").strip()
+                    if "INSTALL_FAILED_USER_RESTRICTED" in err_txt:
+                        self._adb("-s", serial, "push", str(APK_PATH), "/sdcard/Download/PocketCam.apk", timeout=20.0)
+                        msg = "Install via USB blocked — pushed APK to Download/PocketCam.apk (tap on phone to install)"
+                        self._install_blocked_serials[serial] = msg
+                        return False, msg
+                    if "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in err_txt:
+                        msg = "Signature mismatch on phone — uninstall old PocketCam first, then replug USB"
+                        self._install_blocked_serials[serial] = msg
+                        return False, msg
+                    return False, f"APK install failed: {err_txt}"
 
-            self._adb("-s", serial, "shell", "pm", "grant", ANDROID_PKG, "android.permission.CAMERA")
-            self._adb("-s", serial, "shell", "pm", "grant", ANDROID_PKG, "android.permission.RECORD_AUDIO")
-            self._adb("-s", serial, "shell", "pm", "grant", ANDROID_PKG, "android.permission.POST_NOTIFICATIONS")
+            # Best-effort grants (non-fatal on Xiaomi HyperOS / MIUI)
+            for perm in ("CAMERA", "RECORD_AUDIO", "POST_NOTIFICATIONS"):
+                self._adb("-s", serial, "shell", "pm", "grant", ANDROID_PKG, f"android.permission.{perm}")
             self._setup_done_serial = serial
 
-        # Ensure local ADB port forwards are registered (fast local daemon check, zero USB chatter)
+        # Ensure local ADB port forwards point to selected device serial
         fwd_list = self._adb("forward", "--list").stdout
-        if f"tcp:{CONTROL_PORT}" not in fwd_list:
+        if self._forwarded_serial != serial or f"tcp:{CONTROL_PORT}" not in fwd_list:
+            self._adb("forward", "--remove-all")
             self._adb("-s", serial, "forward", f"tcp:{VIDEO_PORT}", f"tcp:{VIDEO_PORT}")
             self._adb("-s", serial, "forward", f"tcp:{CONTROL_PORT}", f"tcp:{CONTROL_PORT}")
             self._adb("-s", serial, "forward", f"tcp:{SPOOL_PORT}", f"tcp:{SPOOL_PORT}")
+            self._forwarded_serial = serial
 
         # If PocketCam isn't open on the phone, send ONE push notification per USB plug-in — NEVER force-open!
         if not is_phone_control_alive("127.0.0.1", CONTROL_PORT, timeout=0.35):
@@ -456,9 +584,11 @@ class StreamController:
 
     def _spool_read_loop(self, sock: socket.socket):
         session_meta = None
+        session_kind = "4k"
         incoming_dir = None
         audio_fp = None
         frames_list = []
+        astro_count = 0
 
         try:
             while self.running and sock == self.spool_sock:
@@ -473,6 +603,7 @@ class StreamController:
                     if audio_fp:
                         audio_fp.close()
                         audio_fp = None
+                    session_kind = "4k"
                     meta = json.loads(payload.decode("utf-8"))
                     session_id = meta.get("sessionId", time.strftime("%Y%m%d_%H%M%S"))
                     session_meta = meta
@@ -487,12 +618,61 @@ class StreamController:
                         received_frames=0,
                     )
 
+                elif pkt_type == ord("H"):
+                    if audio_fp:
+                        audio_fp.close()
+                        audio_fp = None
+                    session_kind = "astro"
+                    meta = json.loads(payload.decode("utf-8"))
+                    session_id = meta.get("sessionId", time.strftime("%Y%m%d_%H%M%S"))
+                    session_meta = meta
+                    incoming_dir = ASTRO_DIR / f".incoming_{session_id}"
+                    shutil.rmtree(incoming_dir, ignore_errors=True)
+                    incoming_dir.mkdir(parents=True, exist_ok=True)
+                    (incoming_dir / "session.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                    frames_list = []
+                    astro_count = 0
+                    self._emit_astro_event(
+                        "capturing",
+                        f"Astro {meta.get('astroMode', 'overnight').upper()} • Tier {meta.get('tier', 1)} ({meta.get('width')}x{meta.get('height')}) started...",
+                        pct=0,
+                        received_frames=0,
+                    )
+
+                elif pkt_type in (ord("R"), ord("K"), ord("Y")):
+                    if incoming_dir is None:
+                        continue
+                    if len(payload) < 4:
+                        continue
+                    meta_len = struct.unpack(">I", payload[:4])[0]
+                    if 4 + meta_len > len(payload):
+                        continue
+                    fmeta = json.loads(payload[4 : 4 + meta_len].decode("utf-8"))
+                    body = payload[4 + meta_len :]
+                    astro_count += 1
+                    is_dark = (pkt_type == ord("K")) or bool(fmeta.get("isDark", False))
+                    prefix = "dark" if is_dark else "light"
+                    ext = ".rawz" if pkt_type in (ord("R"), ord("K")) else ".jpg"
+                    stem = f"{prefix}_{astro_count:06d}"
+                    (incoming_dir / f"{stem}{ext}").write_bytes(body)
+                    (incoming_dir / f"{stem}.json").write_text(json.dumps(fmeta), encoding="utf-8")
+                    temp_c = fmeta.get("batteryTempC", 30.0)
+                    tgt = int((session_meta or {}).get("targetFrames", 0))
+                    prog_pct = min(99, int(100 * astro_count / tgt)) if tgt > 0 else 0
+                    self._emit_astro_event(
+                        "capturing",
+                        f"Streamed {prefix} frame {astro_count}" + (f"/{tgt}" if tgt > 0 else "") + f" ({temp_c:.1f}°C • Phone 0 MB)",
+                        pct=prog_pct,
+                        received_frames=astro_count,
+                    )
+
                 elif pkt_type == ord("A"):
                     if audio_fp and payload:
                         audio_fp.write(payload)
 
                 elif pkt_type == ord("F"):
                     if incoming_dir is None:
+                        session_kind = "4k"
                         session_id = time.strftime("%Y%m%d_%H%M%S")
                         session_meta = {
                             "sessionId": session_id,
@@ -523,7 +703,15 @@ class StreamController:
                         audio_fp.flush()
                         audio_fp.close()
                         audio_fp = None
-                    if incoming_dir and frames_list:
+                    if session_kind == "astro" and incoming_dir and astro_count > 0:
+                        meta_copy = dict(session_meta or {})
+                        dir_copy = incoming_dir
+                        threading.Thread(
+                            target=self._run_astro_processor,
+                            args=(meta_copy, dir_copy, astro_count),
+                            daemon=True,
+                        ).start()
+                    elif incoming_dir and frames_list:
                         meta_copy = dict(session_meta or {})
                         dir_copy = incoming_dir
                         flist_copy = list(frames_list)
@@ -533,10 +721,14 @@ class StreamController:
                             daemon=True,
                         ).start()
                     else:
-                        self._emit_studio_event("idle", "Recording had 0 frames.", received_frames=0)
+                        if session_kind == "astro":
+                            self._emit_astro_event("error", "Astro session had 0 frames.")
+                        else:
+                            self._emit_studio_event("idle", "Recording had 0 frames.", received_frames=0)
                     session_meta = None
                     incoming_dir = None
                     frames_list = []
+                    astro_count = 0
 
         except (EOFError, OSError):
             pass
@@ -549,14 +741,71 @@ class StreamController:
             if self.spool_sock == sock:
                 self.spool_sock = None
 
+    def _run_astro_processor(self, meta: dict, spool_dir: Path, frame_count: int):
+        """Launch scientific Astro stacking / timelapse engine inside isolated .venv."""
+        py_bin = str(VENV_PYTHON) if VENV_PYTHON.exists() else sys.executable
+        if not ASTRO_PROCESSOR.exists():
+            self._emit_astro_event("error", f"Missing {ASTRO_PROCESSOR}")
+            return
+
+        self._emit_astro_event(
+            "processing",
+            f"Processing {frame_count} astro frames on laptop...",
+            pct=2,
+            received_frames=frame_count,
+        )
+        cmd = [py_bin, str(ASTRO_PROCESSOR), "--session-dir", str(spool_dir), "--out-dir", str(ASTRO_DIR)]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            last_out_path = ""
+            if proc.stdout:
+                for line in proc.stdout:
+                    s = line.strip()
+                    if s.startswith("PROGRESS "):
+                        parts = s.split(" ", 2)
+                        pct = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 50
+                        msg = parts[2] if len(parts) > 2 else "Processing..."
+                        self._emit_astro_event("processing", msg, pct=pct, received_frames=frame_count)
+                    elif s.startswith("{"):
+                        try:
+                            res_obj = json.loads(s)
+                            outs = res_obj.get("outputs", {})
+                            last_out_path = outs.get("jpg") or outs.get("timelapseMp4") or outs.get("masterDark") or ""
+                        except Exception:
+                            pass
+            _, stderr_txt = proc.communicate()
+            if proc.returncode != 0:
+                err = (stderr_txt or "").strip() or "Astro processing failed"
+                self._emit_astro_event("error", f"Astro error: {err}", pct=0)
+                return
+
+            done_msg = f"Astro complete! Saved to {Path(last_out_path).name if last_out_path else ASTRO_DIR}"
+            self._emit_astro_event("done", done_msg, pct=100, received_frames=frame_count, last_output=last_out_path)
+            if shutil.which("notify-send"):
+                try:
+                    subprocess.Popen(
+                        ["notify-send", "PocketCam Astrophotography Ready", done_msg],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                except OSError:
+                    pass
+        except Exception as e:
+            self._emit_astro_event("error", f"Astro runner failed: {e}", pct=0)
+
     def _master_4k_video(self, meta: dict, spool_dir: Path, frames_list: list[tuple[str, int]]):
         """High-quality FFmpeg 4K Studio Mastering on Laptop CPU/GPU."""
         num_frames = len(frames_list)
         session_id = meta.get("sessionId", time.strftime("%Y%m%d_%H%M%S"))
         out_mp4 = VIDEOS_DIR / f"PocketCam_4K_{session_id}.mp4"
         tmp_mp4 = spool_dir / "master_render.mp4"
-        use_nvenc = has_nvenc_4k()
-        enc_label = "NVIDIA NVENC GPU" if use_nvenc else "CPU Fast H.264"
+        hw_enc = select_hw_encoder()
+        enc_label = {"h264_nvenc": "NVIDIA NVENC GPU", "h264_vaapi": "VAAPI GPU"}.get(hw_enc, "CPU Fast H.264")
 
         self._emit_studio_event(
             "mastering",
@@ -612,7 +861,7 @@ class StreamController:
                 cmd += ["-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", str(audio_pcm)]
 
             cmd += ["-vf", vf_str]
-            if use_nvenc:
+            if hw_enc == "h264_nvenc":
                 cmd += [
                     "-c:v", "h264_nvenc",
                     "-preset", "p6",
@@ -622,6 +871,13 @@ class StreamController:
                     "-b:v", "0",
                     "-profile:v", "high",
                     "-pix_fmt", "yuv420p",
+                ]
+            elif hw_enc == "h264_vaapi":
+                cmd += [
+                    "-vaapi_device", "/dev/dri/renderD128",
+                    "-vf", f"{vf_str},format=nv12,hwupload",
+                    "-c:v", "h264_vaapi",
+                    "-qp", "18",
                 ]
             else:
                 cmd += [
@@ -686,7 +942,7 @@ class StreamController:
                         new_sig, _ = self._build_vf_chain()
                         if self.on_phone_state_cb:
                             self.on_phone_state_cb(dict(self.phone_state))
-                        if self.phone_state.get("studioRecording"):
+                        if self.phone_state.get("studioRecording") or self.phone_state.get("astroActive"):
                             self._stop_ffmpeg()
                         elif old_sig != new_sig and self.ffmpeg_proc is not None:
                             self._start_ffmpeg(target_host)
@@ -757,8 +1013,25 @@ class StreamController:
             self._connect_control_reader(target_host)
             self._connect_spool_reader(target_host)
 
-            is_4k_mode = self.phone_state.get("mode") == "4k_studio"
+            cur_mode = self.phone_state.get("mode", "webcam")
+            is_4k_mode = cur_mode == "4k_studio"
+            is_astro_mode = cur_mode == "astro"
             is_4k_rec = bool(self.phone_state.get("studioRecording", False))
+            is_astro_act = bool(self.phone_state.get("astroActive", False))
+
+            if is_astro_act:
+                self._stop_ffmpeg()
+                cap = self.phone_state.get("astroCaptured", 0)
+                snt = self.phone_state.get("astroSent", 0)
+                tgt = self.phone_state.get("astroTargetFrames", 0)
+                temp_c = self.phone_state.get("astroTempC", 30.0)
+                tgt_s = f"/{tgt}" if tgt > 0 else ""
+                self._emit_status(
+                    "astro_rec",
+                    f"ASTRO CAPTURE • {conn_label} • Frame {cap}{tgt_s} (Sent {snt}) • {temp_c:.1f}°C • Phone 0 MB"
+                )
+                time.sleep(0.5)
+                continue
 
             if is_4k_rec:
                 self._stop_ffmpeg()
@@ -785,7 +1058,16 @@ class StreamController:
                 self.send_command("KEYFRAME")
 
             cam_txt = "Rear" if self.phone_state.get("facing") == "back" else "Front"
-            if is_4k_mode:
+            if is_astro_mode:
+                tier = self.phone_state.get("astroTier", 2)
+                rw = self.phone_state.get("rawWidth", 3840)
+                rh = self.phone_state.get("rawHeight", 2160)
+                npf = self.phone_state.get("npfRecSec", 6.0)
+                self._emit_status(
+                    "astro",
+                    f"ASTRO MODE (Tier {tier} {rw}x{rh} • NPF {npf:.1f}s) • {conn_label} • {cam_txt} Star Focus Active"
+                )
+            elif is_4k_mode:
                 sw = self.phone_state.get("studioWidth", 3840)
                 sh = self.phone_state.get("studioHeight", 2160)
                 self._emit_status(
@@ -846,6 +1128,7 @@ def run_daemon():
     ctrl = StreamController(
         on_status_cb=lambda code, msg: print(f"[{code}] {msg}", flush=True),
         on_studio_event_cb=lambda st: print(f"[studio:{st['phase']}] {st['message']}", flush=True),
+        on_astro_event_cb=lambda st: print(f"[astro:{st['phase']}] ({st.get('pct', 0)}%) {st['message']}", flush=True),
     )
 
     def _sig(_s, _f):
@@ -878,14 +1161,17 @@ def run_gui():
     window { background-color: #0f172a; color: #f8fafc; }
     .card { background-color: #1e293b; border-radius: 12px; padding: 14px; }
     .card-4k { background-color: #1e1b4b; border: 1px solid #7c3aed; border-radius: 12px; padding: 14px; }
+    .card-astro { background-color: #091326; border: 1px solid #0284c7; border-radius: 12px; padding: 14px; }
     .title-lbl { font-size: 18px; font-weight: bold; color: #f8fafc; }
     .sub-lbl { font-size: 12px; color: #94a3b8; }
     .badge-live { background-color: #059669; color: #ffffff; border-radius: 999px; padding: 6px 12px; font-weight: bold; }
     .badge-4k   { background-color: #7c3aed; color: #ffffff; border-radius: 999px; padding: 6px 12px; font-weight: bold; }
+    .badge-astro { background-color: #0284c7; color: #ffffff; border-radius: 999px; padding: 6px 12px; font-weight: bold; }
     .badge-rec  { background-color: #dc2626; color: #ffffff; border-radius: 999px; padding: 6px 12px; font-weight: bold; }
     .badge-wait { background-color: #d97706; color: #ffffff; border-radius: 999px; padding: 6px 12px; font-weight: bold; }
     .badge-err  { background-color: #dc2626; color: #ffffff; border-radius: 999px; padding: 6px 12px; font-weight: bold; }
     .rec-btn    { background: #dc2626; color: #ffffff; font-weight: bold; border-radius: 8px; padding: 8px; }
+    .astro-btn  { background: #0284c7; color: #ffffff; font-weight: bold; border-radius: 8px; padding: 8px; }
     """
     provider = Gtk.CssProvider()
     provider.load_from_data(css)
@@ -893,9 +1179,9 @@ def run_gui():
         Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
     )
 
-    win = Gtk.Window(title="PocketCam — Webcam & 4K Studio")
-    win.set_default_size(520, 620)
-    win.set_border_width(16)
+    win = Gtk.Window(title="PocketCam — Webcam, 4K Studio & Scientific Astro")
+    win.set_default_size(560, 720)
+    win.set_border_width(14)
     win.set_position(Gtk.WindowPosition.CENTER)
 
     settings = Gtk.Settings.get_default()
@@ -905,8 +1191,12 @@ def run_gui():
     updating_ui = {"flag": False}
     ctrl = StreamController()
 
+    scroll = Gtk.ScrolledWindow()
+    scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    win.add(scroll)
+
     vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-    win.add(vbox)
+    scroll.add(vbox)
 
     # Header
     hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -927,15 +1217,25 @@ def run_gui():
     hdr.pack_end(btn_notify, False, False, 0)
     vbox.pack_start(hdr, False, False, 0)
 
-    # Synced Mode Switcher (Webcam vs 4K Studio)
+    # Synced Mode Switcher (Webcam vs 4K Studio vs Scientific Astro)
     mode_switch_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     mode_switch_card.get_style_context().add_class("card")
     btn_tab_webcam = Gtk.ToggleButton(label="Live Webcam (1080p)")
     btn_tab_webcam.set_active(True)
-    btn_tab_4k = Gtk.ToggleButton(label="4K Studio Capture (Synced with Phone)")
+    btn_tab_4k = Gtk.ToggleButton(label="4K Studio")
+    btn_tab_astro = Gtk.ToggleButton(label="Astro (Scientific)")
     mode_switch_card.pack_start(btn_tab_webcam, True, True, 0)
     mode_switch_card.pack_start(btn_tab_4k, True, True, 0)
+    mode_switch_card.pack_start(btn_tab_astro, True, True, 0)
     vbox.pack_start(mode_switch_card, False, False, 0)
+
+    # Multi-phone USB Device Selector (auto-shows when >1 ADB device connected)
+    device_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    device_row.get_style_context().add_class("card")
+    device_row.pack_start(Gtk.Label(label="USB Phone:"), False, False, 0)
+    combo_devices = Gtk.ComboBoxText()
+    device_row.pack_start(combo_devices, True, True, 0)
+    vbox.pack_start(device_row, False, False, 0)
 
     # Status Banner Card
     status_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -979,6 +1279,108 @@ def run_gui():
     rec_btn_row.pack_start(btn_play_last, False, False, 0)
     studio_box.pack_start(rec_btn_row, False, False, 0)
     vbox.pack_start(studio_box, False, False, 0)
+
+    # Scientific Astrophotography Panel (auto-reveals when Phone or Laptop selects Astro Mode)
+    astro_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    astro_box.get_style_context().add_class("card-astro")
+
+    lbl_astro_hdr = Gtk.Label(xalign=0)
+    lbl_astro_hdr.set_markup(
+        "<b>Scientific Astrophotography Suite (Dumb-Sensor RAW -> Laptop Pipeline)</b>\n"
+        "<span size='small' foreground='#7dd3fc'>"
+        "Streams calibrated linear RAW frames over USB (0 MB on phone), aligns stars, rejects planes/clouds, and removes city light pollution."
+        "</span>"
+    )
+    lbl_astro_hdr.set_line_wrap(True)
+    astro_box.pack_start(lbl_astro_hdr, False, False, 0)
+
+    lbl_astro_caps = Gtk.Label(label="Sensor: Probing Camera2 capabilities...", xalign=0)
+    lbl_astro_caps.set_line_wrap(True)
+    astro_box.pack_start(lbl_astro_caps, False, False, 0)
+
+    a_row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    a_row1.pack_start(Gtk.Label(label="Mode:"), False, False, 0)
+    combo_astro_mode = Gtk.ComboBoxText()
+    combo_astro_mode.append("overnight", "Overnight Dual (Best Sky Photo + 4K Timelapse)")
+    combo_astro_mode.append("photo", "Deep-Sky Astro Photo (Stacked Master)")
+    combo_astro_mode.append("timelapse", "City-Clean 4K Night Timelapse")
+    combo_astro_mode.set_active_id("overnight")
+    a_row1.pack_start(combo_astro_mode, True, True, 0)
+    astro_box.pack_start(a_row1, False, False, 0)
+
+    a_grid = Gtk.Grid(column_spacing=10, row_spacing=6)
+    a_grid.attach(Gtk.Label(label="Exposure (s):", xalign=0), 0, 0, 1, 1)
+    spin_astro_exp = Gtk.SpinButton.new_with_range(0.1, 30.0, 0.5)
+    spin_astro_exp.set_digits(1)
+    spin_astro_exp.set_value(6.0)
+    a_grid.attach(spin_astro_exp, 1, 0, 1, 1)
+
+    a_grid.attach(Gtk.Label(label="ISO:", xalign=0), 2, 0, 1, 1)
+    spin_astro_iso = Gtk.SpinButton.new_with_range(50, 6400, 100)
+    spin_astro_iso.set_value(1600)
+    a_grid.attach(spin_astro_iso, 3, 0, 1, 1)
+
+    a_grid.attach(Gtk.Label(label="Focus (0=Inf):", xalign=0), 0, 1, 1, 1)
+    spin_astro_focus = Gtk.SpinButton.new_with_range(0.0, 0.5, 0.01)
+    spin_astro_focus.set_digits(2)
+    spin_astro_focus.set_value(0.0)
+    a_grid.attach(spin_astro_focus, 1, 1, 1, 1)
+
+    btn_focus_assist = Gtk.ToggleButton(label="4x Star Focus Assist")
+    a_grid.attach(btn_focus_assist, 2, 1, 2, 1)
+
+    a_grid.attach(Gtk.Label(label="Target Frames (0=Unlim):", xalign=0), 0, 2, 1, 1)
+    spin_astro_frames = Gtk.SpinButton.new_with_range(0, 2000, 10)
+    spin_astro_frames.set_value(150)
+    a_grid.attach(spin_astro_frames, 1, 2, 1, 1)
+
+    a_grid.attach(Gtk.Label(label="Duration (min):", xalign=0), 2, 2, 1, 1)
+    spin_astro_dur = Gtk.SpinButton.new_with_range(0, 720, 15)
+    spin_astro_dur.set_value(240)
+    a_grid.attach(spin_astro_dur, 3, 2, 1, 1)
+
+    a_grid.attach(Gtk.Label(label="TL Burst:", xalign=0), 0, 3, 1, 1)
+    spin_astro_burst = Gtk.SpinButton.new_with_range(1, 8, 1)
+    spin_astro_burst.set_value(2)
+    a_grid.attach(spin_astro_burst, 1, 3, 1, 1)
+
+    a_grid.attach(Gtk.Label(label="Interval (s):", xalign=0), 2, 3, 1, 1)
+    spin_astro_interval = Gtk.SpinButton.new_with_range(0, 120, 1)
+    spin_astro_interval.set_value(0)
+    a_grid.attach(spin_astro_interval, 3, 3, 1, 1)
+    astro_box.pack_start(a_grid, False, False, 0)
+
+    a_opts = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    chk_astro_autoclean = Gtk.CheckButton(label="Auto-clean raw frames")
+    chk_astro_autoclean.set_active(True)
+    chk_astro_trails = Gtk.CheckButton(label="Star-Trails")
+    chk_astro_trails.set_active(True)
+    chk_astro_psf = Gtk.CheckButton(label="PSF Sharpen")
+    chk_astro_psf.set_active(True)
+    a_opts.pack_start(chk_astro_autoclean, True, True, 0)
+    a_opts.pack_start(chk_astro_trails, False, False, 0)
+    a_opts.pack_start(chk_astro_psf, False, False, 0)
+    astro_box.pack_start(a_opts, False, False, 0)
+
+    prog_astro = Gtk.ProgressBar()
+    prog_astro.set_show_text(True)
+    prog_astro.set_text(f"Ready — Outputs save to {ASTRO_DIR}")
+    astro_box.pack_start(prog_astro, False, False, 0)
+
+    a_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    btn_astro_darks = Gtk.Button(label="Capture 10 Darks")
+    btn_astro_start = Gtk.Button(label="★ Start Astro Session (Sleep Mode)")
+    btn_astro_start.get_style_context().add_class("astro-btn")
+    btn_astro_folder = Gtk.Button(label="Open Folder")
+    btn_astro_view = Gtk.Button(label="View Latest")
+    btn_astro_view.set_sensitive(False)
+    a_btns.pack_start(btn_astro_darks, False, False, 0)
+    a_btns.pack_start(btn_astro_start, True, True, 0)
+    a_btns.pack_start(btn_astro_folder, False, False, 0)
+    a_btns.pack_start(btn_astro_view, False, False, 0)
+    astro_box.pack_start(a_btns, False, False, 0)
+
+    vbox.pack_start(astro_box, False, False, 0)
 
     # Connection Mode Card
     conn_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -1079,10 +1481,12 @@ def run_gui():
         if btn.get_active():
             updating_ui["flag"] = True
             btn_tab_4k.set_active(False)
+            btn_tab_astro.set_active(False)
             updating_ui["flag"] = False
             studio_box.set_visible(False)
+            astro_box.set_visible(False)
             ctrl.send_command("MODE webcam")
-        elif not btn_tab_4k.get_active():
+        elif not (btn_tab_4k.get_active() or btn_tab_astro.get_active()):
             btn.set_active(True)
 
     def on_tab_4k(btn):
@@ -1091,14 +1495,99 @@ def run_gui():
         if btn.get_active():
             updating_ui["flag"] = True
             btn_tab_webcam.set_active(False)
+            btn_tab_astro.set_active(False)
             updating_ui["flag"] = False
             studio_box.set_visible(True)
+            astro_box.set_visible(False)
             ctrl.send_command("MODE 4k_studio")
-        elif not btn_tab_webcam.get_active():
+        elif not (btn_tab_webcam.get_active() or btn_tab_astro.get_active()):
+            btn.set_active(True)
+
+    def on_tab_astro(btn):
+        if updating_ui["flag"]:
+            return
+        if btn.get_active():
+            updating_ui["flag"] = True
+            btn_tab_webcam.set_active(False)
+            btn_tab_4k.set_active(False)
+            updating_ui["flag"] = False
+            studio_box.set_visible(False)
+            astro_box.set_visible(True)
+            ctrl.send_command("MODE astro")
+        elif not (btn_tab_webcam.get_active() or btn_tab_4k.get_active()):
             btn.set_active(True)
 
     btn_tab_webcam.connect("toggled", on_tab_webcam)
     btn_tab_4k.connect("toggled", on_tab_4k)
+    btn_tab_astro.connect("toggled", on_tab_astro)
+
+    def on_device_changed(cb):
+        if updating_ui["flag"]:
+            return
+        sel = cb.get_active_text()
+        if sel:
+            ctrl.set_preferred_serial(sel)
+
+    combo_devices.connect("changed", on_device_changed)
+
+    def send_astro_cfg(*_args):
+        if updating_ui["flag"]:
+            return
+        cfg_payload = {
+            "subMode": combo_astro_mode.get_active_id() or "overnight",
+            "exposureMs": int(round(spin_astro_exp.get_value() * 1000.0)),
+            "iso": int(spin_astro_iso.get_value()),
+            "focusDist": round(float(spin_astro_focus.get_value()), 3),
+            "targetFrames": int(spin_astro_frames.get_value()),
+            "durationMin": int(spin_astro_dur.get_value()),
+            "burstSize": int(spin_astro_burst.get_value()),
+            "intervalSec": int(spin_astro_interval.get_value()),
+            "keepRaw": not chk_astro_autoclean.get_active(),
+            "starTrails": chk_astro_trails.get_active(),
+            "psfSharpen": chk_astro_psf.get_active(),
+        }
+        ctrl.send_command("ASTRO_CFG " + json.dumps(cfg_payload))
+
+    for wgt, sig in (
+        (combo_astro_mode, "changed"),
+        (spin_astro_exp, "value-changed"),
+        (spin_astro_iso, "value-changed"),
+        (spin_astro_focus, "value-changed"),
+        (spin_astro_frames, "value-changed"),
+        (spin_astro_dur, "value-changed"),
+        (spin_astro_burst, "value-changed"),
+        (spin_astro_interval, "value-changed"),
+        (chk_astro_autoclean, "toggled"),
+        (chk_astro_trails, "toggled"),
+        (chk_astro_psf, "toggled"),
+    ):
+        wgt.connect(sig, send_astro_cfg)
+
+    btn_focus_assist.connect(
+        "toggled",
+        lambda b: None if updating_ui["flag"] else ctrl.send_command(f"FOCUS_ASSIST {'on' if b.get_active() else 'off'}")
+    )
+    btn_astro_darks.connect("clicked", lambda _b: (send_astro_cfg(), ctrl.send_command("ASTRO_DARKS 10")))
+
+    def on_astro_start_clicked(_b):
+        if ctrl.phone_state.get("astroActive"):
+            ctrl.send_command("ASTRO_STOP")
+        else:
+            send_astro_cfg()
+            ctrl.send_command("ASTRO_START")
+
+    btn_astro_start.connect("clicked", on_astro_start_clicked)
+    btn_astro_folder.connect(
+        "clicked",
+        lambda _b: subprocess.Popen(["xdg-open", str(ASTRO_DIR)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+    )
+
+    def on_astro_view(_b):
+        outp = ctrl.astro_status.get("last_output", "")
+        if outp and os.path.exists(outp):
+            subprocess.Popen(["xdg-open", outp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    btn_astro_view.connect("clicked", on_astro_view)
 
     btn_rec_4k.connect("clicked", lambda _b: ctrl.send_command("RECORD toggle"))
     btn_open_folder.connect(
@@ -1150,19 +1639,36 @@ def run_gui():
         def _apply():
             lbl_status.set_text(msg)
             ctx = lbl_status.get_style_context()
-            for cls in ("badge-live", "badge-4k", "badge-rec", "badge-wait", "badge-err"):
+            for cls in ("badge-live", "badge-4k", "badge-astro", "badge-rec", "badge-wait", "badge-err"):
                 ctx.remove_class(cls)
             if code == "live":
                 ctx.add_class("badge-live")
             elif code == "mode4k":
                 ctx.add_class("badge-4k")
-            elif code == "rec4k":
+            elif code == "astro":
+                ctx.add_class("badge-astro")
+            elif code in ("rec4k", "astro_rec"):
                 ctx.add_class("badge-rec")
             elif code == "no_v4l2":
                 ctx.add_class("badge-err")
             else:
                 ctx.add_class("badge-wait")
             update_v4l2_btn()
+            # Sync multi-device selector
+            serials = list(ctrl.available_serials)
+            device_row.set_visible(len(serials) > 1)
+            if len(serials) > 1:
+                updating_ui["flag"] = True
+                try:
+                    existing = [combo_devices.get_model()[i][0] for i in range(len(combo_devices.get_model()))]
+                    if existing != serials:
+                        combo_devices.remove_all()
+                        for s in serials:
+                            combo_devices.append_text(s)
+                        active_s = ctrl.preferred_serial if ctrl.preferred_serial in serials else serials[0]
+                        combo_devices.set_active(serials.index(active_s))
+                finally:
+                    updating_ui["flag"] = False
             return False
         GLib.idle_add(_apply)
 
@@ -1170,10 +1676,14 @@ def run_gui():
         def _apply():
             updating_ui["flag"] = True
             try:
-                is_4k = st.get("mode") == "4k_studio"
+                cur_m = st.get("mode", "webcam")
+                is_4k = cur_m == "4k_studio"
+                is_astro = cur_m == "astro"
                 btn_tab_4k.set_active(is_4k)
-                btn_tab_webcam.set_active(not is_4k)
+                btn_tab_astro.set_active(is_astro)
+                btn_tab_webcam.set_active(not is_4k and not is_astro)
                 studio_box.set_visible(is_4k)
+                astro_box.set_visible(is_astro)
 
                 is_rec = bool(st.get("studioRecording", False))
                 is_drain = bool(st.get("studioDraining", False))
@@ -1187,6 +1697,42 @@ def run_gui():
                 else:
                     btn_rec_4k.set_label("●  Record 4K Studio Video")
                     btn_rec_4k.set_sensitive(True)
+
+                # Sync Astro capabilities & controls
+                tier = int(st.get("astroTier", 2))
+                rw = int(st.get("rawWidth", 3840))
+                rh = int(st.get("rawHeight", 2160))
+                cfa = st.get("cfa", "GBRG")
+                npf = float(st.get("npfRecSec", 6.0))
+                dev = st.get("deviceModel", "Phone")
+                tier_desc = f"Tier 1: 10-bit RAW ({rw}x{rh} {cfa})" if tier == 1 else f"Tier 2: Manual YUV Fallback ({rw}x{rh})"
+                lbl_astro_caps.set_text(f"{dev} • {tier_desc} • NPF Rec: {npf:.1f}s • Temp: {float(st.get('astroTempC', 30.0)):.1f}°C")
+
+                exp_min_s = max(0.1, int(st.get("expMinMs", 1)) / 1000.0)
+                exp_max_s = max(0.5, int(st.get("expMaxMs", 300)) / 1000.0)
+                spin_astro_exp.set_range(exp_min_s, exp_max_s)
+                spin_astro_exp.set_value(int(st.get("astroExpMs", 6000)) / 1000.0)
+                spin_astro_iso.set_range(int(st.get("isoMin", 100)), int(st.get("isoMax", 3200)))
+                spin_astro_iso.set_value(int(st.get("astroIso", 1600)))
+                combo_astro_mode.set_active_id(st.get("astroSubMode", "overnight"))
+                spin_astro_focus.set_value(float(st.get("astroFocusDist", 0.0)))
+                spin_astro_frames.set_value(int(st.get("astroTargetFrames", 150)))
+                spin_astro_dur.set_value(int(st.get("astroDurationMin", 240)))
+                spin_astro_burst.set_value(int(st.get("astroBurstSize", 2)))
+                spin_astro_interval.set_value(int(st.get("astroIntervalSec", 0)))
+                chk_astro_autoclean.set_active(not bool(st.get("astroKeepRaw", False)))
+                chk_astro_trails.set_active(bool(st.get("astroStarTrails", True)))
+                chk_astro_psf.set_active(bool(st.get("astroPsfSharpen", True)))
+                btn_focus_assist.set_active(bool(st.get("focusAssist", False)))
+
+                astro_act = bool(st.get("astroActive", False))
+                btn_astro_darks.set_sensitive(not astro_act)
+                btn_focus_assist.set_sensitive(not astro_act)
+                if astro_act:
+                    mm, ss = divmod(int(st.get("astroElapsedSec", 0)), 60)
+                    btn_astro_start.set_label(f"■ Stop & Process ({mm:02d}:{ss:02d})")
+                else:
+                    btn_astro_start.set_label("★ Start Astro Session (Sleep Mode)")
 
                 chk_mirror.set_active(bool(st.get("mirror", False)))
                 chk_torch.set_active(bool(st.get("torch", False)))
@@ -1209,9 +1755,20 @@ def run_gui():
             return False
         GLib.idle_add(_apply)
 
+    def ui_astro_cb(st: dict):
+        def _apply():
+            pct = max(0, min(100, int(st.get("pct", 0))))
+            prog_astro.set_fraction(pct / 100.0)
+            prog_astro.set_text(st.get("message", ""))
+            last_o = st.get("last_output", "")
+            btn_astro_view.set_sensitive(bool(last_o and os.path.exists(last_o)))
+            return False
+        GLib.idle_add(_apply)
+
     ctrl.on_status_cb = ui_status_cb
     ctrl.on_phone_state_cb = ui_phone_state_cb
     ctrl.on_studio_event_cb = ui_studio_cb
+    ctrl.on_astro_event_cb = ui_astro_cb
 
     def on_close(*_args):
         ctrl.stop()
@@ -1223,6 +1780,8 @@ def run_gui():
 
     win.show_all()
     studio_box.set_visible(False)
+    astro_box.set_visible(False)
+    device_row.set_visible(False)
     update_v4l2_btn()
     ctrl.start()
     Gtk.main()

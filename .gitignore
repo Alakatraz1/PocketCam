@@ -11,5 +11,9 @@ __pycache__/
 /videos/*
 !/videos/.gitkeep
 
+# Local Astro scientific Python virtual environment & test caches
+/.venv/
+/tests/__pycache__/
+
 # Social media posters & reels
 /content_to_post/

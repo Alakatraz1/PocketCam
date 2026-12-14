@@ -46,12 +46,14 @@ public class StudioSpoolManager {
     }
 
     private static class EncodedItem {
+        final byte packetType;
         final int seq;
         final long timestampNs;
         final byte[] ramData;     // Non-null when held in RAM (fast path, zero disk I/O)
         final File overflowFile;  // Non-null only if RAM budget exceeded
 
-        EncodedItem(int seq, long ts, byte[] ramData, File overflowFile) {
+        EncodedItem(byte packetType, int seq, long ts, byte[] ramData, File overflowFile) {
+            this.packetType = packetType;
             this.seq = seq;
             this.timestampNs = ts;
             this.ramData = ramData;
@@ -68,6 +70,7 @@ public class StudioSpoolManager {
 
     private volatile boolean recording = false;
     private volatile boolean draining = false;
+    private volatile byte sessionHeaderByte = 'S';
     private volatile String activeSessionJson = null;
     private volatile boolean sessionHeaderSent = false;
 
@@ -152,6 +155,7 @@ public class StudioSpoolManager {
         boolean hasMic = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                 == PackageManager.PERMISSION_GRANTED;
 
+        sessionHeaderByte = 'S';
         activeSessionJson = String.format(Locale.US,
                 "{\"sessionId\":\"%s\",\"width\":%d,\"height\":%d,\"fps\":%d,\"rotation\":%d,\"mirror\":%b,\"sampleRate\":%d,\"hasAudio\":%b}",
                 sessionId, width, height, fps, rotation, mirror, SAMPLE_RATE, hasMic);
@@ -169,6 +173,68 @@ public class StudioSpoolManager {
         if (!recording) return;
         recording = false;
         stopAudioCapture();
+        draining = true;
+        synchronized (orderLock) {
+            orderLock.notifyAll();
+        }
+        notifyProgress();
+    }
+
+    // ---- Astro Spool Session API (same RAM-first + auto-clean engine over port 27186) ----
+
+    public synchronized void startAstroSession(String astroHeaderJson) {
+        if (recording || draining) return;
+        purgeSpoolFiles();
+        audioQueue.clear();
+        synchronized (orderLock) {
+            orderedVideoMap.clear();
+            nextSendSeq = 1;
+        }
+        ramBytesInFlight.set(0);
+        capturedFrames.set(0);
+        encodedCount.set(0);
+        sentFrames.set(0);
+        recordStartMs = System.currentTimeMillis();
+
+        sessionHeaderByte = 'H';
+        activeSessionJson = astroHeaderJson;
+        sessionHeaderSent = false;
+        draining = false;
+        recording = true;
+        notifyProgress();
+    }
+
+    public int submitAstroPacket(byte packetType, long timestampNs, byte[] payload) {
+        if (!recording || payload == null || payload.length == 0) {
+            return -1;
+        }
+        int seq = capturedFrames.incrementAndGet();
+        EncodedItem item;
+        if (ramBytesInFlight.get() + payload.length <= MAX_RAM_SPOOL_BYTES) {
+            ramBytesInFlight.addAndGet(payload.length);
+            item = new EncodedItem(packetType, seq, timestampNs, payload, null);
+        } else {
+            File ovf = new File(spoolDir, String.format(Locale.US, "astro_%06d.bin", seq));
+            try (FileOutputStream fos = new FileOutputStream(ovf)) {
+                fos.write(payload);
+                item = new EncodedItem(packetType, seq, timestampNs, null, ovf);
+            } catch (IOException e) {
+                Log.e(TAG, "Astro overflow write failed", e);
+                item = new EncodedItem(packetType, seq, timestampNs, payload, null);
+            }
+        }
+        encodedCount.incrementAndGet();
+        synchronized (orderLock) {
+            orderedVideoMap.put(seq, item);
+            orderLock.notifyAll();
+        }
+        notifyProgress();
+        return seq;
+    }
+
+    public synchronized void stopAstroSession() {
+        if (!recording) return;
+        recording = false;
         draining = true;
         synchronized (orderLock) {
             orderLock.notifyAll();
@@ -215,13 +281,13 @@ public class StudioSpoolManager {
                 EncodedItem item;
                 if (ramBytesInFlight.get() + jpegBytes.length <= MAX_RAM_SPOOL_BYTES) {
                     ramBytesInFlight.addAndGet(jpegBytes.length);
-                    item = new EncodedItem(seq, tsNs, jpegBytes, null);
+                    item = new EncodedItem((byte) 'F', seq, tsNs, jpegBytes, null);
                 } else {
                     File ovf = new File(spoolDir, String.format(Locale.US, "ovf_%06d.jpg", seq));
                     try (FileOutputStream fos = new FileOutputStream(ovf)) {
                         fos.write(jpegBytes);
                     }
-                    item = new EncodedItem(seq, tsNs, null, ovf);
+                    item = new EncodedItem((byte) 'F', seq, tsNs, null, ovf);
                 }
 
                 encodedCount.incrementAndGet();
@@ -236,22 +302,28 @@ public class StudioSpoolManager {
                 Log.e(TAG, "Parallel 4K JPEG encode error", e);
                 encodedCount.incrementAndGet();
                 synchronized (orderLock) {
-                    orderedVideoMap.put(seq, new EncodedItem(seq, tsNs, new byte[0], null));
+                    orderedVideoMap.put(seq, new EncodedItem((byte) 'F', seq, tsNs, new byte[0], null));
                     orderLock.notifyAll();
                 }
             }
         });
     }
 
-    private static void extractYuv420ToNv21(Image img, byte[] nv21, int w, int h) {
+    /**
+     * Converts Android YUV_420_888 into NV21 (VU interleaved) cleanly across Qualcomm, MediaTek, Exynos, and Tensor
+     * without assuming VU memory aliasing or incurring per-pixel JNI ByteBuffer.get() overhead.
+     */
+    public static void extractYuv420ToNv21(Image img, byte[] nv21, int w, int h) {
         Image.Plane[] planes = img.getPlanes();
         ByteBuffer yBuf = planes[0].getBuffer();
         ByteBuffer uBuf = planes[1].getBuffer();
         ByteBuffer vBuf = planes[2].getBuffer();
 
         int yRowStride = planes[0].getRowStride();
-        int uvRowStride = planes[1].getRowStride();
-        int uvPixelStride = planes[1].getPixelStride();
+        int uRowStride = planes[1].getRowStride();
+        int vRowStride = planes[2].getRowStride();
+        int uPixelStride = planes[1].getPixelStride();
+        int vPixelStride = planes[2].getPixelStride();
 
         int ySize = w * h;
 
@@ -268,28 +340,29 @@ public class StudioSpoolManager {
             }
         }
 
-        // 2. Fast copy UV planes into NV21 (VU interleaved)
-        vBuf.position(0);
-        uBuf.position(0);
+        // 2. Row-buffered copy of U & V planes into NV21 (V then U) — safe on all SoCs (NV12/NV21/I420)
         int chromaH = h / 2;
         int chromaW = w / 2;
+        byte[] uRow = new byte[Math.max(uRowStride, chromaW * uPixelStride)];
+        byte[] vRow = new byte[Math.max(vRowStride, chromaW * vPixelStride)];
 
-        if (uvPixelStride == 2 && uvRowStride == w && vBuf.remaining() >= (ySize / 2 - 1)) {
-            // Semi-planar hardware layout (Qualcomm CamX): bulk native copy!
-            int copyLen = Math.min(vBuf.remaining(), ySize / 2);
-            vBuf.get(nv21, ySize, copyLen);
-            if (copyLen < ySize / 2 && uBuf.remaining() > 0) {
-                nv21[ySize + ySize / 2 - 1] = uBuf.get(uBuf.limit() - 1);
+        int outPos = ySize;
+        for (int r = 0; r < chromaH; r++) {
+            int uStart = r * uRowStride;
+            int vStart = r * vRowStride;
+            int uRead = Math.min(uRow.length, uBuf.limit() - uStart);
+            int vRead = Math.min(vRow.length, vBuf.limit() - vStart);
+            if (uRead > 0) {
+                uBuf.position(uStart);
+                uBuf.get(uRow, 0, uRead);
             }
-        } else {
-            int outPos = ySize;
-            for (int r = 0; r < chromaH; r++) {
-                int rowBase = r * uvRowStride;
-                for (int c = 0; c < chromaW; c++) {
-                    int idx = rowBase + c * uvPixelStride;
-                    nv21[outPos++] = vBuf.get(idx);
-                    nv21[outPos++] = uBuf.get(idx);
-                }
+            if (vRead > 0) {
+                vBuf.position(vStart);
+                vBuf.get(vRow, 0, vRead);
+            }
+            for (int c = 0; c < chromaW; c++) {
+                nv21[outPos++] = vRow[c * vPixelStride];
+                nv21[outPos++] = uRow[c * uPixelStride];
             }
         }
     }
@@ -395,11 +468,11 @@ public class StudioSpoolManager {
                     continue;
                 }
 
-                // 1. Send session start header once
+                // 1. Send session start header once ('S' for 4K Studio, 'H' for Astro)
                 String hdrJson = activeSessionJson;
                 if (hdrJson != null && !sessionHeaderSent) {
                     byte[] jb = hdrJson.getBytes(StandardCharsets.UTF_8);
-                    out.writeByte('S');
+                    out.writeByte(sessionHeaderByte);
                     out.writeLong(0L);
                     out.writeInt(jb.length);
                     out.write(jb);
@@ -442,12 +515,12 @@ public class StudioSpoolManager {
                     }
 
                     if (payload != null && payload.length > 0) {
-                        out.writeByte('F');
+                        out.writeByte(nextItem.packetType);
                         out.writeLong(nextItem.timestampNs);
                         out.writeInt(payload.length);
                         out.write(payload);
                         int sf = sentFrames.incrementAndGet();
-                        if (sf % 5 == 0) {
+                        if (sf % 5 == 0 || nextItem.packetType != (byte) 'F') {
                             notifyProgress();
                         }
                     }

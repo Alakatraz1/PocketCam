@@ -12,9 +12,13 @@ import android.graphics.Matrix;
 import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
+import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.TextureView;
@@ -41,6 +45,7 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
     private TextureView textureView;
     private Button tabWebcam;
     private Button tab4k;
+    private Button tabAstro;
     private TextView statusBadge;
     private TextView subStatusText;
     private Button btnRes;
@@ -49,6 +54,14 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
     private LinearLayout studioCard;
     private TextView studioInfoText;
     private Button btnRecord4k;
+
+    private LinearLayout astroCard;
+    private TextView astroTierText;
+    private TextView astroInfoText;
+    private Button btnAstroDarks;
+    private Button btnFocusAssist;
+    private Button btnBatteryUnrestrict;
+    private Button btnAstroStart;
 
     private Button btnFlip;
     private Button btnRotate;
@@ -61,6 +74,9 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
     private int lastStreamW = 1920;
     private int lastStreamH = 1080;
     private boolean updatingUiFromState = false;
+    private boolean prevAstroActive = false;
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final Runnable autoDimRunnable = () -> setDimMode(true);
 
     private final ServiceConnection conn = new ServiceConnection() {
         @Override
@@ -247,18 +263,24 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
         );
         modeBarLp.bottomMargin = dp(10);
 
-        tabWebcam = makeTabButton("Webcam (1080p Live)", true);
+        tabWebcam = makeTabButton("Webcam", true);
         tabWebcam.setOnClickListener(v -> {
             if (service != null) service.setMode("webcam");
         });
 
-        tab4k = makeTabButton("4K Studio Capture", false);
+        tab4k = makeTabButton("4K Studio", false);
         tab4k.setOnClickListener(v -> {
             if (service != null) service.setMode("4k_studio");
         });
 
+        tabAstro = makeTabButton("Astro", false);
+        tabAstro.setOnClickListener(v -> {
+            if (service != null) service.setMode("astro");
+        });
+
         modeBar.addView(tabWebcam, new LinearLayout.LayoutParams(0, dp(36), 1f));
         modeBar.addView(tab4k, new LinearLayout.LayoutParams(0, dp(36), 1f));
+        modeBar.addView(tabAstro, new LinearLayout.LayoutParams(0, dp(36), 1f));
         topPanel.addView(modeBar, modeBarLp);
 
         // Status Row
@@ -355,6 +377,73 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
         ));
 
         bottomDock.addView(studioCard, scLp);
+
+        // Astrophotography Panel (shown when mode == "astro")
+        astroCard = new LinearLayout(this);
+        astroCard.setOrientation(LinearLayout.VERTICAL);
+        astroCard.setPadding(dp(14), dp(12), dp(14), dp(12));
+        astroCard.setBackground(makePill("#E60B1324", 16));
+        astroCard.setVisibility(View.GONE);
+        LinearLayout.LayoutParams acLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        acLp.bottomMargin = dp(12);
+
+        astroTierText = new TextView(this);
+        astroTierText.setText("Dumb-Sensor RAW Pipeline • Streams to PC & keeps 0 MB on phone");
+        astroTierText.setTextColor(Color.parseColor("#38BDF8"));
+        astroTierText.setTypeface(Typeface.DEFAULT_BOLD);
+        astroTierText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        astroTierText.setGravity(Gravity.CENTER);
+        astroTierText.setPadding(0, 0, 0, dp(4));
+        astroCard.addView(astroTierText);
+
+        astroInfoText = new TextView(this);
+        astroInfoText.setText("Set tripod toward sky • Adjust settings from Laptop GUI");
+        astroInfoText.setTextColor(Color.parseColor("#E2E8F0"));
+        astroInfoText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        astroInfoText.setGravity(Gravity.CENTER);
+        astroInfoText.setPadding(0, 0, 0, dp(10));
+        astroCard.addView(astroInfoText);
+
+        LinearLayout astroToolRow = new LinearLayout(this);
+        astroToolRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams atrLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        atrLp.bottomMargin = dp(8);
+
+        btnAstroDarks = makeActionButton("10 Darks", "#334155");
+        btnAstroDarks.setOnClickListener(v -> {
+            if (service != null) service.startAstroCapture(true, 10);
+        });
+        btnFocusAssist = makeActionButton("Focus 4x", "#1E293B");
+        btnFocusAssist.setOnClickListener(v -> {
+            if (service != null) service.toggleFocusAssist();
+        });
+        btnBatteryUnrestrict = makeActionButton("Unrestrict", "#1E293B");
+        btnBatteryUnrestrict.setOnClickListener(v -> openBatteryOptimizationSettings());
+
+        addWeighted(astroToolRow, btnAstroDarks);
+        addWeighted(astroToolRow, btnFocusAssist);
+        addWeighted(astroToolRow, btnBatteryUnrestrict);
+        astroCard.addView(astroToolRow, atrLp);
+
+        btnAstroStart = new Button(this);
+        btnAstroStart.setAllCaps(false);
+        btnAstroStart.setText("★  START ASTRO SESSION (SLEEP MODE)");
+        btnAstroStart.setTextColor(Color.WHITE);
+        btnAstroStart.setTypeface(Typeface.DEFAULT_BOLD);
+        btnAstroStart.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        btnAstroStart.setBackground(makePill("#0284C7", 24));
+        btnAstroStart.setOnClickListener(v -> {
+            if (service != null) service.toggleAstroCapture();
+        });
+        astroCard.addView(btnAstroStart, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48)
+        ));
+
+        bottomDock.addView(astroCard, acLp);
 
         // Zoom Row
         LinearLayout zoomRow = new LinearLayout(this);
@@ -488,10 +577,27 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
     }
 
     private void setDimMode(boolean dim) {
+        if (!dim) {
+            uiHandler.removeCallbacks(autoDimRunnable);
+        }
         dimOverlay.setVisibility(dim ? View.VISIBLE : View.GONE);
         WindowManager.LayoutParams lp = getWindow().getAttributes();
         lp.screenBrightness = dim ? 0.01f : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
         getWindow().setAttributes(lp);
+    }
+
+    private void openBatteryOptimizationSettings() {
+        try {
+            Intent i = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+            startActivity(i);
+        } catch (Exception e) {
+            try {
+                Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + getPackageName()));
+                startActivity(i);
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     private void configurePreviewTransform(int viewW, int viewH) {
@@ -519,13 +625,68 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
             }
 
             boolean is4kMode = "4k_studio".equals(st.mode);
-            tabWebcam.setBackground(makePill(is4kMode ? "#00000000" : "#059669", 18));
+            boolean isAstroMode = "astro".equals(st.mode);
+            boolean isWebcamMode = !is4kMode && !isAstroMode;
+
+            tabWebcam.setBackground(makePill(isWebcamMode ? "#059669" : "#00000000", 18));
             tab4k.setBackground(makePill(is4kMode ? "#7C3AED" : "#00000000", 18));
+            tabAstro.setBackground(makePill(isAstroMode ? "#0284C7" : "#00000000", 18));
 
             studioCard.setVisibility(is4kMode ? View.VISIBLE : View.GONE);
-            btnRes.setVisibility(is4kMode ? View.GONE : View.VISIBLE);
+            astroCard.setVisibility(isAstroMode ? View.VISIBLE : View.GONE);
+            btnRes.setVisibility(isWebcamMode ? View.VISIBLE : View.GONE);
 
-            if (is4kMode) {
+            if (st.astroActive && !prevAstroActive) {
+                uiHandler.removeCallbacks(autoDimRunnable);
+                uiHandler.postDelayed(autoDimRunnable, 5000);
+            } else if (!st.astroActive && prevAstroActive) {
+                uiHandler.removeCallbacks(autoDimRunnable);
+                setDimMode(false);
+            }
+            prevAstroActive = st.astroActive;
+
+            if (isAstroMode) {
+                String tierTag = (st.astroTier == 1)
+                        ? String.format(Locale.US, "TIER 1: RAW BAYER %dx%d (%s) • NPF %.1fs",
+                                st.rawWidth, st.rawHeight, st.cfa, st.npfRecSec)
+                        : String.format(Locale.US, "TIER 2: MANUAL YUV %dx%d • NPF %.1fs",
+                                st.rawWidth, st.rawHeight, st.npfRecSec);
+                astroTierText.setText(tierTag);
+
+                if (st.astroActive) {
+                    long mm = st.astroElapsedSec / 60;
+                    long ss = st.astroElapsedSec % 60;
+                    String tgtStr = st.astroTargetFrames > 0
+                            ? (st.astroCaptured + "/" + st.astroTargetFrames)
+                            : String.valueOf(st.astroCaptured);
+                    statusBadge.setText(String.format(Locale.US,
+                            "%s %s (%02d:%02d) • %.1f°C",
+                            st.astroCapturingDarks ? "DARKS" : "ASTRO",
+                            tgtStr, mm, ss, st.astroTempC));
+                    statusBadge.setBackground(makePill(st.astroThermalCool ? "#D97706" : "#0284C7", 20));
+                    astroInfoText.setText(String.format(Locale.US,
+                            "%s • Sent to PC: %d • Phone storage: 0 MB",
+                            st.astroStatusMsg, st.astroSent));
+                    btnAstroStart.setText("■  STOP & PROCESS ON LAPTOP");
+                    btnAstroStart.setBackground(makePill("#B91C1C", 24));
+                    btnAstroDarks.setEnabled(false);
+                    btnFocusAssist.setEnabled(false);
+                } else {
+                    statusBadge.setText(String.format(Locale.US,
+                            "ASTRO READY • %s %.1fs ISO %d",
+                            st.astroSubMode.toUpperCase(Locale.US), st.astroExpMs / 1000.0, st.astroIso));
+                    statusBadge.setBackground(makePill("#0284C7", 20));
+                    astroInfoText.setText(String.format(Locale.US,
+                            "%s • Focus=%.2f %s",
+                            st.astroStatusMsg, st.astroFocusDist,
+                            st.astroFocusDist <= 0.01f ? "(Infinity ∞)" : "(Manual)"));
+                    btnAstroStart.setText("★  START ASTRO SESSION (SLEEP MODE)");
+                    btnAstroStart.setBackground(makePill("#0284C7", 24));
+                    btnAstroDarks.setEnabled(true);
+                    btnFocusAssist.setEnabled(true);
+                }
+                btnFocusAssist.setBackground(makePill(st.focusAssist ? "#0284C7" : "#1E293B", 12));
+            } else if (is4kMode) {
                 String oisTag = st.hasOis ? " • OIS ON" : "";
                 if (st.studioRecording) {
                     long mm = st.recSec / 60;
@@ -570,14 +731,16 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
             }
 
             String camName = "back".equals(st.facing) ? "Rear Lens" : "Front Lens";
-            String outInfo = is4kMode
+            String outInfo = isAstroMode
+                    ? "Saves to videos/astro/ on PC"
+                    : (is4kMode
                     ? "Saves to videos/ folder on PC"
                     : ((st.wifiIp != null && !st.wifiIp.isEmpty())
                     ? ("Wi-Fi " + st.wifiIp + ":" + CameraStreamerService.VIDEO_PORT)
-                    : ("USB Port " + CameraStreamerService.VIDEO_PORT));
+                    : ("USB Port " + CameraStreamerService.VIDEO_PORT)));
             subStatusText.setText(camName + " • " + outInfo);
 
-            boolean lockControls = st.studioRecording;
+            boolean lockControls = st.studioRecording || st.astroActive;
             btnFlip.setEnabled(!lockControls);
             btnRotate.setEnabled(!lockControls);
             btnMirror.setEnabled(!lockControls);

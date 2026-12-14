@@ -24,7 +24,9 @@ import android.media.Image;
 import android.media.ImageReader;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
 import android.media.MediaFormat;
+import org.json.JSONObject;
 import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
@@ -70,12 +72,13 @@ public class CameraStreamerService extends Service {
     }
 
     public static class StreamState {
-        public String mode = "webcam"; // "webcam" or "4k_studio"
+        public String mode = "webcam"; // "webcam" | "4k_studio" | "astro"
         public String facing = "back";
         public int width = 1920;
         public int height = 1080;
         public int studioWidth = 3840;
         public int studioHeight = 2160;
+        public int studioFps = 24;
         public int fps = 30;
         public float zoom = 1.0f;
         public float maxZoom = 8.0f;
@@ -87,12 +90,44 @@ public class CameraStreamerService extends Service {
         public boolean mirror = false;
         public int connectedClients = 0;
         public String wifiIp = "";
+        public String deviceModel = "";
         public boolean studioRecording = false;
         public boolean studioDraining = false;
         public int captured4k = 0;
         public int sent4k = 0;
         public int pending4k = 0;
         public long recSec = 0;
+
+        // Astrophotography capabilities & live state
+        public int astroTier = 2;
+        public int rawWidth = 3840;
+        public int rawHeight = 2160;
+        public String cfa = "GBRG";
+        public int isoMin = 100;
+        public int isoMax = 3200;
+        public int expMinMs = 1;
+        public int expMaxMs = 300;
+        public float npfRecSec = 6.0f;
+        public boolean astroActive = false;
+        public boolean astroCapturingDarks = false;
+        public String astroSubMode = "overnight";
+        public int astroIso = 1600;
+        public int astroExpMs = 6000;
+        public float astroFocusDist = 0.0f;
+        public int astroTargetFrames = 150;
+        public int astroBurstSize = 2;
+        public int astroIntervalSec = 0;
+        public int astroDurationMin = 240;
+        public boolean astroKeepRaw = false;
+        public boolean astroStarTrails = true;
+        public boolean astroPsfSharpen = true;
+        public int astroCaptured = 0;
+        public int astroSent = 0;
+        public long astroElapsedSec = 0;
+        public float astroTempC = 30.0f;
+        public boolean astroThermalCool = false;
+        public boolean focusAssist = false;
+        public String astroStatusMsg = "Astro ready";
     }
 
     public class LocalBinder extends Binder {
@@ -124,6 +159,10 @@ public class CameraStreamerService extends Service {
 
     private ImageReader studioImageReader;
     private StudioSpoolManager spoolManager;
+    private AstroCaptureManager astroManager;
+    private volatile boolean focusAssist = false;
+    private int encoderMaxWidth = 1920;
+    private int encoderMaxHeight = 1080;
 
     private SurfaceTexture previewSurfaceTexture;
     private Surface previewSurface;
@@ -226,7 +265,9 @@ public class CameraStreamerService extends Service {
     private final Runnable recTicker = new Runnable() {
         @Override
         public void run() {
-            if (spoolManager != null && (spoolManager.isRecording() || spoolManager.isDraining())) {
+            boolean astroOn = (astroManager != null && astroManager.isActive());
+            boolean spoolOn = (spoolManager != null && (spoolManager.isRecording() || spoolManager.isDraining()));
+            if (astroOn || spoolOn) {
                 broadcastState();
                 cameraHandler.postDelayed(this, 500);
             }
@@ -258,6 +299,22 @@ public class CameraStreamerService extends Service {
                 cameraHandler.post(this::broadcastState);
             }
         });
+        astroManager = new AstroCaptureManager(this, spoolManager, new AstroCaptureManager.Callback() {
+            @Override
+            public void onAstroStateChanged() {
+                if (cameraHandler != null) {
+                    cameraHandler.post(CameraStreamerService.this::broadcastState);
+                }
+            }
+
+            @Override
+            public void onAstroSessionFinished(boolean stoppedByUser) {
+                if (cameraHandler != null) {
+                    cameraHandler.post(() -> onAstroSessionFinishedInternal());
+                }
+            }
+        });
+        probeBestEncoderCeiling();
 
         startNetworkServers();
     }
@@ -290,6 +347,9 @@ public class CameraStreamerService extends Service {
     public void onDestroy() {
         serversRunning = false;
         closeServerSockets();
+        if (astroManager != null) {
+            astroManager.shutdown();
+        }
         if (spoolManager != null) {
             spoolManager.shutdown();
         }
@@ -369,16 +429,91 @@ public class CameraStreamerService extends Service {
 
     public void setMode(String mode) {
         cameraHandler.post(() -> {
-            String norm = ("4k".equalsIgnoreCase(mode) || "4k_studio".equalsIgnoreCase(mode))
-                    ? "4k_studio" : "webcam";
+            String m = mode == null ? "" : mode.toLowerCase(Locale.US);
+            String norm;
+            if ("4k".equals(m) || "4k_studio".equals(m)) {
+                norm = "4k_studio";
+            } else if ("astro".equals(m)) {
+                norm = "astro";
+            } else {
+                norm = "webcam";
+            }
             if (!norm.equals(currentMode)) {
-                if (spoolManager.isRecording()) {
+                if (astroManager != null && astroManager.isActive()) {
+                    astroManager.stopCapture(true);
+                } else if (spoolManager.isRecording()) {
                     stopStudioRecordingInternal();
                 }
+                if (!"astro".equals(norm)) {
+                    focusAssist = false;
+                }
                 currentMode = norm;
+                if (cameraDevice != null && encoderRunning) {
+                    createCaptureSessionInternal();
+                }
                 broadcastState();
             } else {
                 broadcastState();
+            }
+        });
+    }
+
+    public void setFocusAssist(boolean enabled) {
+        cameraHandler.post(() -> {
+            focusAssist = enabled;
+            if (cameraDevice != null && encoderRunning) {
+                createCaptureSessionInternal();
+            }
+            broadcastState();
+        });
+    }
+
+    public void toggleFocusAssist() {
+        setFocusAssist(!focusAssist);
+    }
+
+    public void updateAstroConfig(String jsonStr) {
+        cameraHandler.post(() -> {
+            if (astroManager == null) return;
+            try {
+                JSONObject obj = new JSONObject(jsonStr);
+                astroManager.getConfig().applyJson(obj, astroManager.getCapabilities());
+                if ("astro".equals(currentMode) && cameraDevice != null && encoderRunning && !astroManager.isActive()) {
+                    applyDynamicParameters();
+                }
+                broadcastState();
+            } catch (Exception e) {
+                Log.w(TAG, "Invalid ASTRO_CFG JSON: " + jsonStr, e);
+            }
+        });
+    }
+
+    public void startAstroCapture(boolean darks, int darkCountOverride) {
+        cameraHandler.post(() -> {
+            if (!"astro".equals(currentMode)) {
+                currentMode = "astro";
+            }
+            startAstroCaptureInternal(darks, darkCountOverride);
+        });
+    }
+
+    public void stopAstroCapture() {
+        cameraHandler.post(() -> {
+            if (astroManager != null && astroManager.isActive()) {
+                astroManager.stopCapture(true);
+            }
+        });
+    }
+
+    public void toggleAstroCapture() {
+        cameraHandler.post(() -> {
+            if (astroManager != null && astroManager.isActive()) {
+                astroManager.stopCapture(true);
+            } else {
+                if (!"astro".equals(currentMode)) {
+                    currentMode = "astro";
+                }
+                startAstroCaptureInternal(false, 0);
             }
         });
     }
@@ -458,22 +593,24 @@ public class CameraStreamerService extends Service {
 
     public void flipCamera() {
         cameraHandler.post(() -> {
-            if (spoolManager.isRecording()) return; // lock lens while actively recording a 4K take
+            if (spoolManager.isRecording() || (astroManager != null && astroManager.isActive())) return;
             currentFacing = "back".equals(currentFacing) ? "front" : "back";
             currentTorch = false;
             currentZoom = 1.0f;
+            focusAssist = false;
             restartPipelineInternal();
         });
     }
 
     public void setFacing(String facing) {
         cameraHandler.post(() -> {
-            if (spoolManager.isRecording()) return;
+            if (spoolManager.isRecording() || (astroManager != null && astroManager.isActive())) return;
             String norm = "front".equalsIgnoreCase(facing) ? "front" : "back";
             if (!norm.equals(currentFacing)) {
                 currentFacing = norm;
                 currentTorch = false;
                 currentZoom = 1.0f;
+                focusAssist = false;
                 restartPipelineInternal();
             } else {
                 broadcastState();
@@ -483,12 +620,14 @@ public class CameraStreamerService extends Service {
 
     public void setResolution(int w, int h) {
         cameraHandler.post(() -> {
-            if (spoolManager.isRecording()) return;
-            if (w != currentWidth || h != currentHeight) {
-                currentWidth = w;
-                currentHeight = h;
+            if (spoolManager.isRecording() || (astroManager != null && astroManager.isActive())) return;
+            int cw = Math.min(w, encoderMaxWidth);
+            int ch = Math.min(h, encoderMaxHeight);
+            if (cw != currentWidth || ch != currentHeight) {
+                currentWidth = cw;
+                currentHeight = ch;
                 if (previewSurfaceTexture != null) {
-                    previewSurfaceTexture.setDefaultBufferSize(w, h);
+                    previewSurfaceTexture.setDefaultBufferSize(cw, ch);
                 }
                 restartPipelineInternal();
             }
@@ -522,7 +661,7 @@ public class CameraStreamerService extends Service {
 
     public void cycleRotation() {
         cameraHandler.post(() -> {
-            if (spoolManager.isRecording()) return;
+            if (spoolManager.isRecording() || (astroManager != null && astroManager.isActive())) return;
             userRotation = (userRotation + 90) % 360;
             broadcastState();
         });
@@ -530,7 +669,7 @@ public class CameraStreamerService extends Service {
 
     public void setRotation(int deg) {
         cameraHandler.post(() -> {
-            if (spoolManager.isRecording()) return;
+            if (spoolManager.isRecording() || (astroManager != null && astroManager.isActive())) return;
             int norm = ((deg % 360) + 360) % 360;
             if (norm == 0 || norm == 90 || norm == 180 || norm == 270) {
                 userRotation = norm;
@@ -545,7 +684,7 @@ public class CameraStreamerService extends Service {
 
     public void setMirror(boolean mirror) {
         cameraHandler.post(() -> {
-            if (spoolManager.isRecording()) return;
+            if (spoolManager.isRecording() || (astroManager != null && astroManager.isActive())) return;
             userMirror = mirror;
             broadcastState();
         });
@@ -553,6 +692,75 @@ public class CameraStreamerService extends Service {
 
     public void requestKeyframe() {
         cameraHandler.post(this::requestSyncFrameInternal);
+    }
+
+    private void probeBestEncoderCeiling() {
+        try {
+            MediaCodecList list = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
+            for (MediaCodecInfo info : list.getCodecInfos()) {
+                if (!info.isEncoder()) continue;
+                String[] types = info.getSupportedTypes();
+                for (String t : types) {
+                    if (MediaFormat.MIMETYPE_VIDEO_AVC.equalsIgnoreCase(t)) {
+                        MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(t);
+                        MediaCodecInfo.VideoCapabilities vcaps = caps != null ? caps.getVideoCapabilities() : null;
+                        if (vcaps != null) {
+                            encoderMaxWidth = vcaps.getSupportedWidths().getUpper();
+                            encoderMaxHeight = vcaps.getSupportedHeights().getUpper();
+                            if (encoderMaxWidth >= 1920 && encoderMaxHeight >= 1080) {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Encoder probe fallback to 1080p", e);
+        }
+        if (currentWidth > encoderMaxWidth || currentHeight > encoderMaxHeight) {
+            currentWidth = Math.min(currentWidth, 1280);
+            currentHeight = Math.min(currentHeight, 720);
+        }
+    }
+
+    // ---- Astro Capture Session Lifecycle (on cameraHandler) ----
+
+    private void startAstroCaptureInternal(boolean darks, int darkCountOverride) {
+        if (astroManager == null || cameraDevice == null) return;
+        if (astroManager.isActive() || spoolManager.isRecording() || spoolManager.isDraining()) {
+            return;
+        }
+        stopEncoderOnlyInternal();
+        closeStudioReaderInternal();
+        if (astroManager.prepareSession(darks, darkCountOverride)) {
+            createCaptureSessionInternal();
+            cameraHandler.removeCallbacks(recTicker);
+            cameraHandler.postDelayed(recTicker, 500);
+            broadcastState();
+        }
+    }
+
+    private void onAstroSessionFinishedInternal() {
+        if (captureSession != null) {
+            try {
+                captureSession.close();
+            } catch (Exception ignored) {
+            }
+            captureSession = null;
+        }
+        if (astroManager != null) {
+            astroManager.closeReader();
+        }
+        if (cameraDevice != null && serversRunning) {
+            try {
+                setupEncoderInternal(currentWidth, currentHeight, currentFps);
+                createCaptureSessionInternal();
+            } catch (Exception e) {
+                Log.e(TAG, "Failed restoring preview after Astro session", e);
+                restartPipelineInternal();
+            }
+        }
+        broadcastState();
     }
 
     // ---- 4K Studio Recording Lifecycle (on cameraHandler) ----
@@ -694,6 +902,9 @@ public class CameraStreamerService extends Service {
             }
 
             CameraCharacteristics chars = cameraManager.getCameraCharacteristics(camId);
+            if (astroManager != null) {
+                astroManager.updateCharacteristics(chars);
+            }
             Integer sensorOri = chars.get(CameraCharacteristics.SENSOR_ORIENTATION);
             currentSensorOrientation = (sensorOri != null) ? sensorOri : 90;
 
@@ -889,13 +1100,37 @@ public class CameraStreamerService extends Service {
             captureSession = null;
         }
 
-        boolean is4kRec = (spoolManager != null && spoolManager.isRecording() && studioImageReader != null);
-        if (!is4kRec && encoderInputSurface == null) {
+        boolean isAstroCap = (astroManager != null && astroManager.isActive() && astroManager.getReaderSurface() != null);
+        boolean is4kRec = (!isAstroCap && spoolManager != null && spoolManager.isRecording() && studioImageReader != null);
+        if (!isAstroCap && !is4kRec && encoderInputSurface == null) {
             return;
         }
 
         try {
             List<Surface> targets = new ArrayList<>();
+
+            if (isAstroCap) {
+                Surface astroSurf = astroManager.getReaderSurface();
+                targets.add(astroSurf);
+                cameraDevice.createCaptureSession(targets, new CameraCaptureSession.StateCallback() {
+                    @Override
+                    public void onConfigured(CameraCaptureSession session) {
+                        if (cameraDevice == null) return;
+                        captureSession = session;
+                        astroManager.onCaptureSessionReady(cameraDevice, session, cameraHandler);
+                        broadcastState();
+                    }
+
+                    @Override
+                    public void onConfigureFailed(CameraCaptureSession session) {
+                        Log.e(TAG, "Astro CaptureSession configure failed");
+                        if (astroManager != null && astroManager.isActive()) {
+                            astroManager.stopCapture(false);
+                        }
+                    }
+                }, cameraHandler);
+                return;
+            }
 
             if (is4kRec) {
                 Surface yuvSurf = studioImageReader.getSurface();
@@ -928,8 +1163,17 @@ public class CameraStreamerService extends Service {
                     captureBuilder.addTarget(previewSurface);
                 }
 
-                captureBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
-                captureBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, new Range<>(currentFps, currentFps));
+                if ("astro".equals(currentMode)) {
+                    // Star Focus Preview: lock manual infinity focus so user sees actual star sharpness!
+                    captureBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
+                    if (astroManager != null) {
+                        captureBuilder.set(CaptureRequest.LENS_FOCUS_DISTANCE, astroManager.getConfig().focusDist);
+                    }
+                    captureBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, new Range<>(15, 30));
+                } else {
+                    captureBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+                    captureBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, new Range<>(currentFps, currentFps));
+                }
             }
 
             applyParametersToBuilder(captureBuilder);
@@ -982,11 +1226,18 @@ public class CameraStreamerService extends Service {
             b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                     CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON);
         }
+        if ("astro".equals(currentMode) && astroManager != null && !astroManager.isActive()) {
+            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
+            b.set(CaptureRequest.LENS_FOCUS_DISTANCE, astroManager.getConfig().focusDist);
+        }
+        float effZoom = ("astro".equals(currentMode) && focusAssist)
+                ? Math.min(currentMaxZoom, Math.max(4.0f, currentZoom))
+                : currentZoom;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            b.set(CaptureRequest.CONTROL_ZOOM_RATIO, currentZoom);
-        } else if (sensorActiveArray != null && currentZoom > 1.0f) {
-            int cw = (int) (sensorActiveArray.width() / currentZoom);
-            int ch = (int) (sensorActiveArray.height() / currentZoom);
+            b.set(CaptureRequest.CONTROL_ZOOM_RATIO, effZoom);
+        } else if (sensorActiveArray != null && effZoom > 1.0f) {
+            int cw = (int) (sensorActiveArray.width() / effZoom);
+            int ch = (int) (sensorActiveArray.height() / effZoom);
             int cx = (sensorActiveArray.width() - cw) / 2;
             int cy = (sensorActiveArray.height() - ch) / 2;
             b.set(CaptureRequest.SCALER_CROP_REGION, new Rect(cx, cy, cx + cw, cy + ch));
@@ -1244,9 +1495,38 @@ public class CameraStreamerService extends Service {
             case "KEYFRAME":
                 requestKeyframe();
                 break;
+            case "ASTRO_CFG": {
+                int sp = cmdLine.indexOf(' ');
+                if (sp > 0) {
+                    updateAstroConfig(cmdLine.substring(sp + 1).trim());
+                }
+                break;
+            }
+            case "ASTRO_START":
+                startAstroCapture(false, 0);
+                break;
+            case "ASTRO_DARKS": {
+                int cnt = 10;
+                try {
+                    if (!arg.isEmpty()) cnt = Integer.parseInt(arg);
+                } catch (NumberFormatException ignored) {
+                }
+                startAstroCapture(true, cnt);
+                break;
+            }
+            case "ASTRO_STOP":
+                stopAstroCapture();
+                break;
+            case "FOCUS_ASSIST":
+                if ("toggle".equalsIgnoreCase(arg)) {
+                    toggleFocusAssist();
+                } else {
+                    setFocusAssist("on".equalsIgnoreCase(arg) || "1".equals(arg) || "true".equalsIgnoreCase(arg));
+                }
+                break;
             case "RESTART":
                 cameraHandler.post(() -> {
-                    if (!spoolManager.isRecording()) {
+                    if (!spoolManager.isRecording() && (astroManager == null || !astroManager.isActive())) {
                         restartPipelineInternal();
                     }
                 });
@@ -1277,6 +1557,7 @@ public class CameraStreamerService extends Service {
         st.height = currentHeight;
         st.studioWidth = studioWidth;
         st.studioHeight = studioHeight;
+        st.studioFps = studioFps;
         st.fps = currentFps;
         st.zoom = currentZoom;
         st.maxZoom = currentMaxZoom;
@@ -1288,32 +1569,122 @@ public class CameraStreamerService extends Service {
         st.mirror = userMirror;
         st.connectedClients = videoClients.size();
         st.wifiIp = detectWifiIp();
+        st.deviceModel = Build.MANUFACTURER + " " + Build.MODEL;
+        st.focusAssist = focusAssist;
 
         if (spoolManager != null) {
-            st.studioRecording = spoolManager.isRecording();
-            st.studioDraining = spoolManager.isDraining();
+            boolean rawSpoolActive = spoolManager.isRecording();
+            boolean astroRunningNow = (astroManager != null && astroManager.isActive());
+            st.studioRecording = rawSpoolActive && !astroRunningNow;
+            st.studioDraining = spoolManager.isDraining() && !astroRunningNow;
             st.captured4k = spoolManager.getCapturedFrames();
             st.sent4k = spoolManager.getSentFrames();
             st.pending4k = spoolManager.getPendingFrames();
             st.recSec = spoolManager.getElapsedSeconds();
         }
 
-        boolean isStreaming = (cameraDevice != null && captureSession != null
-                && (encoderRunning || st.studioRecording));
+        if (astroManager != null) {
+            AstroCaptureManager.AstroCapabilities ac = astroManager.getCapabilities();
+            AstroCaptureManager.AstroConfig cfg = astroManager.getConfig();
+            st.astroTier = ac.tier;
+            st.rawWidth = ac.rawWidth;
+            st.rawHeight = ac.rawHeight;
+            st.cfa = ac.cfa;
+            st.isoMin = ac.isoMin;
+            st.isoMax = ac.isoMax;
+            st.expMinMs = ac.expMinMs();
+            st.expMaxMs = ac.expMaxMs();
+            st.npfRecSec = ac.npfRecSec;
 
-        String json = String.format(Locale.US,
-                "{\"mode\":\"%s\",\"facing\":\"%s\",\"width\":%d,\"height\":%d," +
-                        "\"studioWidth\":%d,\"studioHeight\":%d,\"fps\":%d,\"zoom\":%.2f,\"maxZoom\":%.2f," +
-                        "\"torch\":%b,\"hasFlash\":%b,\"hasOis\":%b,\"sensorOrientation\":%d,\"userRotation\":%d," +
-                        "\"mirror\":%b,\"clients\":%d,\"streaming\":%b,\"frames\":%d," +
-                        "\"studioRecording\":%b,\"studioDraining\":%b,\"captured4k\":%d,\"sent4k\":%d," +
-                        "\"pending4k\":%d,\"recSec\":%d,\"wifiIp\":\"%s\"}\n",
-                st.mode, st.facing, st.width, st.height,
-                st.studioWidth, st.studioHeight, st.fps, st.zoom, st.maxZoom,
-                st.torch, st.hasFlash, st.hasOis, st.sensorOrientation, st.userRotation,
-                st.mirror, st.connectedClients, isStreaming, encodedFrames,
-                st.studioRecording, st.studioDraining, st.captured4k, st.sent4k,
-                st.pending4k, st.recSec, st.wifiIp);
+            st.astroActive = astroManager.isActive();
+            st.astroCapturingDarks = astroManager.isCapturingDarks();
+            st.astroSubMode = cfg.subMode;
+            st.astroIso = cfg.iso;
+            st.astroExpMs = cfg.exposureMs;
+            st.astroFocusDist = cfg.focusDist;
+            st.astroTargetFrames = astroManager.isActive() ? astroManager.getActiveTargetCount() : cfg.targetFrames;
+            st.astroBurstSize = cfg.burstSize;
+            st.astroIntervalSec = cfg.intervalSec;
+            st.astroDurationMin = cfg.durationMin;
+            st.astroKeepRaw = cfg.keepRaw;
+            st.astroStarTrails = cfg.starTrails;
+            st.astroPsfSharpen = cfg.psfSharpen;
+            st.astroCaptured = astroManager.getCapturedCount();
+            st.astroSent = (spoolManager != null && st.astroActive) ? spoolManager.getSentFrames() : 0;
+            st.astroElapsedSec = astroManager.getElapsedSeconds();
+            st.astroTempC = astroManager.getLastBatteryTempC();
+            st.astroThermalCool = astroManager.isThermalCooling();
+            st.astroStatusMsg = astroManager.getStatusMsg();
+        }
+
+        boolean isStreaming = (cameraDevice != null && captureSession != null
+                && (encoderRunning || st.studioRecording || st.astroActive));
+
+        String json;
+        try {
+            JSONObject o = new JSONObject();
+            o.put("mode", st.mode);
+            o.put("facing", st.facing);
+            o.put("width", st.width);
+            o.put("height", st.height);
+            o.put("studioWidth", st.studioWidth);
+            o.put("studioHeight", st.studioHeight);
+            o.put("studioFps", st.studioFps);
+            o.put("fps", st.fps);
+            o.put("zoom", Math.round(st.zoom * 100.0) / 100.0);
+            o.put("maxZoom", Math.round(st.maxZoom * 100.0) / 100.0);
+            o.put("torch", st.torch);
+            o.put("hasFlash", st.hasFlash);
+            o.put("hasOis", st.hasOis);
+            o.put("sensorOrientation", st.sensorOrientation);
+            o.put("userRotation", st.userRotation);
+            o.put("mirror", st.mirror);
+            o.put("clients", st.connectedClients);
+            o.put("streaming", isStreaming);
+            o.put("frames", encodedFrames);
+            o.put("studioRecording", st.studioRecording);
+            o.put("studioDraining", st.studioDraining);
+            o.put("captured4k", st.captured4k);
+            o.put("sent4k", st.sent4k);
+            o.put("pending4k", st.pending4k);
+            o.put("recSec", st.recSec);
+            o.put("wifiIp", st.wifiIp);
+            o.put("deviceModel", st.deviceModel);
+
+            o.put("astroTier", st.astroTier);
+            o.put("rawWidth", st.rawWidth);
+            o.put("rawHeight", st.rawHeight);
+            o.put("cfa", st.cfa);
+            o.put("isoMin", st.isoMin);
+            o.put("isoMax", st.isoMax);
+            o.put("expMinMs", st.expMinMs);
+            o.put("expMaxMs", st.expMaxMs);
+            o.put("npfRecSec", st.npfRecSec);
+            o.put("astroActive", st.astroActive);
+            o.put("astroCapturingDarks", st.astroCapturingDarks);
+            o.put("astroSubMode", st.astroSubMode);
+            o.put("astroIso", st.astroIso);
+            o.put("astroExpMs", st.astroExpMs);
+            o.put("astroFocusDist", st.astroFocusDist);
+            o.put("astroTargetFrames", st.astroTargetFrames);
+            o.put("astroBurstSize", st.astroBurstSize);
+            o.put("astroIntervalSec", st.astroIntervalSec);
+            o.put("astroDurationMin", st.astroDurationMin);
+            o.put("astroKeepRaw", st.astroKeepRaw);
+            o.put("astroStarTrails", st.astroStarTrails);
+            o.put("astroPsfSharpen", st.astroPsfSharpen);
+            o.put("astroCaptured", st.astroCaptured);
+            o.put("astroSent", st.astroSent);
+            o.put("astroElapsedSec", st.astroElapsedSec);
+            o.put("astroTempC", st.astroTempC);
+            o.put("astroThermalCool", st.astroThermalCool);
+            o.put("focusAssist", st.focusAssist);
+            o.put("astroStatusMsg", st.astroStatusMsg);
+
+            json = o.toString() + "\n";
+        } catch (Exception e) {
+            return;
+        }
         byte[] jsonBytes = json.getBytes(StandardCharsets.UTF_8);
 
         for (ClientConn c : controlClients) {

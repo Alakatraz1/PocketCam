@@ -15,9 +15,21 @@ if [[ ! -d "${SDK_DIR}" ]]; then
   exit 1
 fi
 
-BUILD_TOOLS="$(ls -d "${SDK_DIR}/build-tools/"* 2>/dev/null | sort -V | tail -n 1 || true)"
-PLATFORM_DIR="$(ls -d "${SDK_DIR}/platforms/android-"* 2>/dev/null | sort -V | tail -n 1 || true)"
+# Prefer stable integer release SDKs over preview/beta SDKs (e.g., android-35 over android-37.0)
+BUILD_TOOLS="$(ls -d "${SDK_DIR}/build-tools/"* 2>/dev/null | grep -E '/(3[456])\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+if [[ -z "${BUILD_TOOLS}" ]]; then
+  BUILD_TOOLS="$(ls -d "${SDK_DIR}/build-tools/"* 2>/dev/null | grep -E '/[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+fi
+if [[ -z "${BUILD_TOOLS}" ]]; then
+  BUILD_TOOLS="$(ls -d "${SDK_DIR}/build-tools/"* 2>/dev/null | sort -V | tail -n 1 || true)"
+fi
+
+PLATFORM_DIR="$(ls -d "${SDK_DIR}/platforms/android-"* 2>/dev/null | grep -E '/android-[0-9]+$' | sort -V | tail -n 1 || true)"
+if [[ -z "${PLATFORM_DIR}" ]]; then
+  PLATFORM_DIR="$(ls -d "${SDK_DIR}/platforms/android-"* 2>/dev/null | sort -V | tail -n 1 || true)"
+fi
 ANDROID_JAR="${PLATFORM_DIR}/android.jar"
+echo "Using Android SDK: ${PLATFORM_DIR##*/} | build-tools: ${BUILD_TOOLS##*/}"
 
 if [[ -z "${BUILD_TOOLS}" || ! -f "${ANDROID_JAR}" ]]; then
   echo "Error: Android build-tools or platforms/android-* missing inside ${SDK_DIR}."
