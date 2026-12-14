@@ -125,6 +125,9 @@ public class CameraStreamerService extends Service {
         public boolean astroKeepRaw = false;
         public boolean astroStarTrails = true;
         public boolean astroPsfSharpen = true;
+        public boolean astroAutoMode = true;
+        public String astroWizardStep = "idle";
+        public int astroWizardCountdown = 0;
         public int astroCaptured = 0;
         public int astroSent = 0;
         public long astroElapsedSec = 0;
@@ -258,6 +261,26 @@ public class CameraStreamerService extends Service {
     private int userRotation = 0;
     private boolean userMirror = false;
     private volatile long encodedFrames = 0;
+    private String astroWizardStep = "idle"; // "idle" | "cover_lens" | "capturing_darks" | "uncover_lens" | "capturing_sky"
+    private int astroWizardCountdown = 0;
+    private int wizardDarkCountOverride = 0;
+
+    private final Runnable wizardCountdownTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!"uncover_lens".equals(astroWizardStep)) return;
+            astroWizardCountdown--;
+            if (astroWizardCountdown <= 0) {
+                astroWizardCountdown = 0;
+                launchSkyCaptureWithDrainWait(0);
+            } else {
+                broadcastState();
+                if (cameraHandler != null) {
+                    cameraHandler.postDelayed(this, 1000);
+                }
+            }
+        }
+    };
 
     private final Runnable retryRunnable = () -> {
         if (serversRunning && cameraDevice == null) {
@@ -314,7 +337,7 @@ public class CameraStreamerService extends Service {
             @Override
             public void onAstroSessionFinished(boolean stoppedByUser) {
                 if (cameraHandler != null) {
-                    cameraHandler.post(() -> onAstroSessionFinishedInternal());
+                    cameraHandler.post(() -> onAstroSessionFinishedInternal(stoppedByUser));
                 }
             }
         });
@@ -450,6 +473,10 @@ public class CameraStreamerService extends Service {
                 }
                 if (!"astro".equals(norm)) {
                     focusAssist = false;
+                    cameraHandler.removeCallbacks(wizardCountdownTick);
+                    astroWizardStep = "idle";
+                    astroWizardCountdown = 0;
+                    wizardDarkCountOverride = 0;
                 }
                 currentMode = norm;
                 if (cameraDevice != null && encoderRunning) {
@@ -492,6 +519,128 @@ public class CameraStreamerService extends Service {
         });
     }
 
+    public void setAstroAutoMode(boolean auto) {
+        cameraHandler.post(() -> {
+            if (astroManager == null) return;
+            AstroCaptureManager.AstroConfig cfg = astroManager.getConfig();
+            cfg.autoMode = auto;
+            if (auto) {
+                cfg.applyAutoPreset(astroManager.getCapabilities());
+                if ("astro".equals(currentMode) && cameraDevice != null && encoderRunning && !astroManager.isActive()) {
+                    applyDynamicParameters();
+                }
+            }
+            broadcastState();
+        });
+    }
+
+    public void startGuidedAstroWizard(int darkCountOverride) {
+        cameraHandler.post(() -> {
+            if (astroManager == null || cameraDevice == null) return;
+            if (astroManager.isActive() || spoolManager.isRecording() || spoolManager.isDraining()) {
+                return;
+            }
+            if (!"astro".equals(currentMode)) {
+                currentMode = "astro";
+                if (encoderRunning) {
+                    createCaptureSessionInternal();
+                }
+            }
+            cameraHandler.removeCallbacks(wizardCountdownTick);
+            wizardDarkCountOverride = darkCountOverride;
+            astroWizardCountdown = 0;
+            astroWizardStep = "cover_lens";
+            broadcastState();
+        });
+    }
+
+    public void wizardConfirmCovered() {
+        cameraHandler.post(() -> {
+            if (!"cover_lens".equals(astroWizardStep)) return;
+            if (astroManager == null || cameraDevice == null) {
+                astroWizardStep = "idle";
+                broadcastState();
+                return;
+            }
+            if (astroManager.isActive() || spoolManager.isRecording() || spoolManager.isDraining()) {
+                return;
+            }
+            astroWizardStep = "capturing_darks";
+            astroWizardCountdown = 0;
+            int cnt = wizardDarkCountOverride > 0 ? wizardDarkCountOverride : astroManager.getConfig().darkCount;
+            startAstroCaptureInternal(true, cnt);
+        });
+    }
+
+    public void wizardSkipDarks() {
+        cameraHandler.post(() -> {
+            if (!"cover_lens".equals(astroWizardStep)) return;
+            astroWizardStep = "uncover_lens";
+            astroWizardCountdown = 15;
+            broadcastState();
+            cameraHandler.removeCallbacks(wizardCountdownTick);
+            cameraHandler.postDelayed(wizardCountdownTick, 1000);
+        });
+    }
+
+    public void wizardConfirmUncovered() {
+        cameraHandler.post(() -> {
+            if (!"uncover_lens".equals(astroWizardStep)) return;
+            cameraHandler.removeCallbacks(wizardCountdownTick);
+            astroWizardCountdown = 0;
+            launchSkyCaptureWithDrainWait(0);
+        });
+    }
+
+    public void wizardExtendCountdown() {
+        cameraHandler.post(() -> {
+            if (!"uncover_lens".equals(astroWizardStep)) return;
+            astroWizardCountdown = Math.min(120, astroWizardCountdown + 15);
+            broadcastState();
+        });
+    }
+
+    public void wizardCancel() {
+        cameraHandler.post(() -> {
+            cameraHandler.removeCallbacks(wizardCountdownTick);
+            astroWizardStep = "idle";
+            astroWizardCountdown = 0;
+            wizardDarkCountOverride = 0;
+            if (astroManager != null && astroManager.isActive()) {
+                astroManager.stopCapture(true);
+            }
+            broadcastState();
+        });
+    }
+
+    private void launchSkyCaptureWithDrainWait(int attempt) {
+        if (!"uncover_lens".equals(astroWizardStep) && !"capturing_sky".equals(astroWizardStep)) {
+            return;
+        }
+        if (astroManager == null || cameraDevice == null) {
+            astroWizardStep = "idle";
+            broadcastState();
+            return;
+        }
+        if (astroManager.isActive() || spoolManager.isRecording() || spoolManager.isDraining()) {
+            if (attempt < 25) {
+                cameraHandler.postDelayed(() -> launchSkyCaptureWithDrainWait(attempt + 1), 300);
+            } else {
+                Log.w(TAG, "Timed out waiting for dark spool drain before sky capture");
+                astroWizardStep = "idle";
+                astroWizardCountdown = 0;
+                broadcastState();
+            }
+            return;
+        }
+        astroWizardStep = "capturing_sky";
+        astroWizardCountdown = 0;
+        if (!"astro".equals(currentMode)) {
+            currentMode = "astro";
+        }
+        startAstroCaptureInternal(false, 0);
+    }
+
     public void startAstroCapture(boolean darks, int darkCountOverride) {
         cameraHandler.post(() -> {
             if (!"astro".equals(currentMode)) {
@@ -505,6 +654,12 @@ public class CameraStreamerService extends Service {
         cameraHandler.post(() -> {
             if (astroManager != null && astroManager.isActive()) {
                 astroManager.stopCapture(true);
+            } else if (!"idle".equals(astroWizardStep)) {
+                cameraHandler.removeCallbacks(wizardCountdownTick);
+                astroWizardStep = "idle";
+                astroWizardCountdown = 0;
+                wizardDarkCountOverride = 0;
+                broadcastState();
             }
         });
     }
@@ -513,6 +668,14 @@ public class CameraStreamerService extends Service {
         cameraHandler.post(() -> {
             if (astroManager != null && astroManager.isActive()) {
                 astroManager.stopCapture(true);
+            } else if (!"idle".equals(astroWizardStep)) {
+                cameraHandler.removeCallbacks(wizardCountdownTick);
+                astroWizardStep = "idle";
+                astroWizardCountdown = 0;
+                wizardDarkCountOverride = 0;
+                broadcastState();
+            } else if (astroManager != null && astroManager.getConfig().autoMode) {
+                startGuidedAstroWizard(0);
             } else {
                 if (!"astro".equals(currentMode)) {
                     currentMode = "astro";
@@ -767,7 +930,7 @@ public class CameraStreamerService extends Service {
         }
     }
 
-    private void onAstroSessionFinishedInternal() {
+    private void onAstroSessionFinishedInternal(boolean stoppedByUser) {
         if (captureSession != null) {
             try {
                 captureSession.close();
@@ -777,6 +940,18 @@ public class CameraStreamerService extends Service {
         }
         if (astroManager != null) {
             astroManager.closeReader();
+        }
+        boolean finishedWizardDarks = !stoppedByUser && "capturing_darks".equals(astroWizardStep);
+        if (finishedWizardDarks) {
+            astroWizardStep = "uncover_lens";
+            astroWizardCountdown = 15;
+            cameraHandler.removeCallbacks(wizardCountdownTick);
+            cameraHandler.postDelayed(wizardCountdownTick, 1000);
+        } else {
+            astroWizardStep = "idle";
+            astroWizardCountdown = 0;
+            wizardDarkCountOverride = 0;
+            cameraHandler.removeCallbacks(wizardCountdownTick);
         }
         if (cameraDevice != null && serversRunning) {
             try {
@@ -1532,6 +1707,30 @@ public class CameraStreamerService extends Service {
             case "ASTRO_START":
                 startAstroCapture(false, 0);
                 break;
+            case "ASTRO_GUIDED_START": {
+                int cnt = 0;
+                try {
+                    if (!arg.isEmpty()) cnt = Integer.parseInt(arg);
+                } catch (NumberFormatException ignored) {
+                }
+                startGuidedAstroWizard(cnt);
+                break;
+            }
+            case "ASTRO_WIZARD_COVERED":
+                wizardConfirmCovered();
+                break;
+            case "ASTRO_WIZARD_SKIP_DARKS":
+                wizardSkipDarks();
+                break;
+            case "ASTRO_WIZARD_UNCOVERED":
+                wizardConfirmUncovered();
+                break;
+            case "ASTRO_WIZARD_EXTEND":
+                wizardExtendCountdown();
+                break;
+            case "ASTRO_WIZARD_CANCEL":
+                wizardCancel();
+                break;
             case "ASTRO_DARKS": {
                 int cnt = 10;
                 try {
@@ -1640,6 +1839,9 @@ public class CameraStreamerService extends Service {
             st.astroKeepRaw = cfg.keepRaw;
             st.astroStarTrails = cfg.starTrails;
             st.astroPsfSharpen = cfg.psfSharpen;
+            st.astroAutoMode = cfg.autoMode;
+            st.astroWizardStep = astroWizardStep;
+            st.astroWizardCountdown = astroWizardCountdown;
             st.astroCaptured = astroManager.getCapturedCount();
             st.astroSent = (spoolManager != null && st.astroActive) ? spoolManager.getSentFrames() : 0;
             st.astroElapsedSec = astroManager.getElapsedSeconds();
@@ -1708,6 +1910,9 @@ public class CameraStreamerService extends Service {
             o.put("astroKeepRaw", st.astroKeepRaw);
             o.put("astroStarTrails", st.astroStarTrails);
             o.put("astroPsfSharpen", st.astroPsfSharpen);
+            o.put("astroAutoMode", st.astroAutoMode);
+            o.put("astroWizardStep", st.astroWizardStep);
+            o.put("astroWizardCountdown", st.astroWizardCountdown);
             o.put("astroCaptured", st.astroCaptured);
             o.put("astroSent", st.astroSent);
             o.put("astroElapsedSec", st.astroElapsedSec);

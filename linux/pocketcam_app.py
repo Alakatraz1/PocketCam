@@ -244,6 +244,9 @@ class StreamController:
             "astroKeepRaw": False,
             "astroStarTrails": True,
             "astroPsfSharpen": True,
+            "astroAutoMode": True,
+            "astroWizardStep": "idle",
+            "astroWizardCountdown": 0,
             "astroCaptured": 0,
             "astroSent": 0,
             "astroElapsedSec": 0,
@@ -1310,6 +1313,16 @@ def run_gui():
     lbl_astro_caps.set_line_wrap(True)
     astro_box.pack_start(lbl_astro_caps, False, False, 0)
 
+    a_mode_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    btn_astro_auto = Gtk.ToggleButton(label="✨ Auto (Guided Wizard)")
+    btn_astro_manual = Gtk.ToggleButton(label="⚙ Manual Controls")
+    btn_astro_auto.set_active(True)
+    btn_astro_auto.get_style_context().add_class("tab-btn")
+    btn_astro_manual.get_style_context().add_class("tab-btn")
+    a_mode_row.pack_start(btn_astro_auto, True, True, 0)
+    a_mode_row.pack_start(btn_astro_manual, True, True, 0)
+    astro_box.pack_start(a_mode_row, False, False, 0)
+
     a_row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     a_row1.pack_start(Gtk.Label(label="Mode:"), False, False, 0)
     combo_astro_mode = Gtk.ComboBoxText()
@@ -1320,16 +1333,43 @@ def run_gui():
     a_row1.pack_start(combo_astro_mode, True, True, 0)
     astro_box.pack_start(a_row1, False, False, 0)
 
+    a_stop_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    a_stop_row.pack_start(Gtk.Label(label="Auto-Stop:"), False, False, 0)
+    combo_autostop = Gtk.ComboBoxText()
+    combo_autostop.append("dawn", "Till Dawn (Auto Sunrise)")
+    combo_autostop.append("clock", "Stop at Clock Time")
+    combo_autostop.append("timer", "Stop after Duration")
+    combo_autostop.append("frames", "Stop after Frames")
+    combo_autostop.append("manual", "Manual Stop")
+    combo_autostop.set_active_id("dawn")
+    a_stop_row.pack_start(combo_autostop, True, True, 0)
+    a_stop_row.pack_start(Gtk.Label(label="Clock:"), False, False, 0)
+    entry_stop_time = Gtk.Entry()
+    entry_stop_time.set_text("05:15")
+    entry_stop_time.set_width_chars(6)
+    entry_stop_time.set_sensitive(False)
+    entry_stop_time.set_tooltip_text("24h stop time (e.g. 05:15 = 5:15 AM next morning)")
+    a_stop_row.pack_start(entry_stop_time, False, False, 0)
+    astro_box.pack_start(a_stop_row, False, False, 0)
+
+    lbl_auto_summary = Gtk.Label(xalign=0)
+    lbl_auto_summary.set_line_wrap(True)
+    lbl_auto_summary.set_markup(
+        "<span foreground='#38BDF8'><b>Auto Mode Active:</b></span> Optimal Exposure, ISO &amp; Infinity Focus are auto-tuned for your sensor. "
+        "Click Start below for the step-by-step Dark Calibration &amp; Sky Wizard."
+    )
+    astro_box.pack_start(lbl_auto_summary, False, False, 0)
+
     a_grid = Gtk.Grid(column_spacing=10, row_spacing=6)
     a_grid.attach(Gtk.Label(label="Exposure (s):", xalign=0), 0, 0, 1, 1)
     spin_astro_exp = Gtk.SpinButton.new_with_range(0.1, 30.0, 0.5)
     spin_astro_exp.set_digits(1)
-    spin_astro_exp.set_value(6.0)
+    spin_astro_exp.set_value(8.0)
     a_grid.attach(spin_astro_exp, 1, 0, 1, 1)
 
     a_grid.attach(Gtk.Label(label="ISO:", xalign=0), 2, 0, 1, 1)
     spin_astro_iso = Gtk.SpinButton.new_with_range(50, 6400, 100)
-    spin_astro_iso.set_value(1600)
+    spin_astro_iso.set_value(1200)
     a_grid.attach(spin_astro_iso, 3, 0, 1, 1)
 
     a_grid.attach(Gtk.Label(label="Focus (0=Inf):", xalign=0), 0, 1, 1, 1)
@@ -1360,24 +1400,6 @@ def run_gui():
     spin_astro_interval = Gtk.SpinButton.new_with_range(0, 120, 1)
     spin_astro_interval.set_value(0)
     a_grid.attach(spin_astro_interval, 3, 3, 1, 1)
-
-    a_grid.attach(Gtk.Label(label="Auto-Stop:", xalign=0), 0, 4, 1, 1)
-    combo_autostop = Gtk.ComboBoxText()
-    combo_autostop.append("dawn", "Till Dawn (Auto Sunrise)")
-    combo_autostop.append("clock", "Stop at Clock Time")
-    combo_autostop.append("timer", "Stop after Duration")
-    combo_autostop.append("frames", "Stop after Frames")
-    combo_autostop.append("manual", "Manual Stop")
-    combo_autostop.set_active_id("dawn")
-    a_grid.attach(combo_autostop, 1, 4, 1, 1)
-
-    a_grid.attach(Gtk.Label(label="Stop Clock (24h):", xalign=0), 2, 4, 1, 1)
-    entry_stop_time = Gtk.Entry()
-    entry_stop_time.set_text("05:15")
-    entry_stop_time.set_width_chars(6)
-    entry_stop_time.set_sensitive(False)
-    entry_stop_time.set_tooltip_text("24h stop time (e.g. 05:15 = 5:15 AM next morning)")
-    a_grid.attach(entry_stop_time, 3, 4, 1, 1)
     astro_box.pack_start(a_grid, False, False, 0)
 
     a_opts = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -1395,6 +1417,25 @@ def run_gui():
     a_opts.pack_start(chk_astro_psf, False, False, 0)
     astro_box.pack_start(a_opts, False, False, 0)
 
+    wizard_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    wizard_card.get_style_context().add_class("card")
+    lbl_wizard_title = Gtk.Label(xalign=0)
+    lbl_wizard_title.set_markup("<b>Guided Step</b>")
+    wizard_card.pack_start(lbl_wizard_title, False, False, 0)
+    lbl_wizard_body = Gtk.Label(xalign=0)
+    lbl_wizard_body.set_line_wrap(True)
+    wizard_card.pack_start(lbl_wizard_body, False, False, 0)
+    w_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    btn_wizard_primary = Gtk.Button(label="✓ Lens Covered — Capture Darks")
+    btn_wizard_primary.get_style_context().add_class("astro-btn")
+    btn_wizard_secondary = Gtk.Button(label="Skip Darks")
+    btn_wizard_cancel = Gtk.Button(label="Cancel")
+    w_btns.pack_start(btn_wizard_primary, True, True, 0)
+    w_btns.pack_start(btn_wizard_secondary, False, False, 0)
+    w_btns.pack_start(btn_wizard_cancel, False, False, 0)
+    wizard_card.pack_start(w_btns, False, False, 0)
+    astro_box.pack_start(wizard_card, False, False, 0)
+
     prog_astro = Gtk.ProgressBar()
     prog_astro.set_show_text(True)
     prog_astro.set_text(f"Ready — Outputs save to {ASTRO_DIR}")
@@ -1402,7 +1443,7 @@ def run_gui():
 
     a_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     btn_astro_darks = Gtk.Button(label="Capture 10 Darks")
-    btn_astro_start = Gtk.Button(label="★ Start Astro Session (Sleep Mode)")
+    btn_astro_start = Gtk.Button(label="★ Start Auto Astro (Guided)")
     btn_astro_start.get_style_context().add_class("astro-btn")
     btn_astro_folder = Gtk.Button(label="Open Folder")
     btn_astro_view = Gtk.Button(label="View Latest")
@@ -1567,6 +1608,7 @@ def run_gui():
         if updating_ui["flag"]:
             return
         cfg_payload = {
+            "autoMode": bool(btn_astro_auto.get_active()),
             "subMode": combo_astro_mode.get_active_id() or "overnight",
             "exposureMs": int(round(spin_astro_exp.get_value() * 1000.0)),
             "iso": int(spin_astro_iso.get_value()),
@@ -1583,6 +1625,43 @@ def run_gui():
             "psfSharpen": chk_astro_psf.get_active(),
         }
         ctrl.send_command("ASTRO_CFG " + json.dumps(cfg_payload))
+
+    def on_astro_mode_toggle(btn, is_auto_btn):
+        if updating_ui["flag"]:
+            return
+        if btn.get_active():
+            updating_ui["flag"] = True
+            btn_astro_auto.set_active(is_auto_btn)
+            btn_astro_manual.set_active(not is_auto_btn)
+            updating_ui["flag"] = False
+            lbl_auto_summary.set_visible(is_auto_btn)
+            a_grid.set_visible(not is_auto_btn)
+            a_opts.set_visible(not is_auto_btn)
+            btn_astro_darks.set_visible(not is_auto_btn)
+            ctrl.send_command("ASTRO_CFG " + json.dumps({"autoMode": is_auto_btn}))
+        elif not (btn_astro_auto.get_active() or btn_astro_manual.get_active()):
+            btn.set_active(True)
+
+    btn_astro_auto.connect("toggled", on_astro_mode_toggle, True)
+    btn_astro_manual.connect("toggled", on_astro_mode_toggle, False)
+
+    def on_wizard_primary(_b):
+        ws = ctrl.phone_state.get("astroWizardStep", "idle")
+        if ws == "cover_lens":
+            ctrl.send_command("ASTRO_WIZARD_COVERED")
+        elif ws == "uncover_lens":
+            ctrl.send_command("ASTRO_WIZARD_UNCOVERED")
+
+    def on_wizard_secondary(_b):
+        ws = ctrl.phone_state.get("astroWizardStep", "idle")
+        if ws == "cover_lens":
+            ctrl.send_command("ASTRO_WIZARD_SKIP_DARKS")
+        elif ws == "uncover_lens":
+            ctrl.send_command("ASTRO_WIZARD_EXTEND")
+
+    btn_wizard_primary.connect("clicked", on_wizard_primary)
+    btn_wizard_secondary.connect("clicked", on_wizard_secondary)
+    btn_wizard_cancel.connect("clicked", lambda _b: ctrl.send_command("ASTRO_WIZARD_CANCEL"))
 
     for wgt, sig in (
         (combo_astro_mode, "changed"),
@@ -1609,8 +1688,11 @@ def run_gui():
     btn_astro_darks.connect("clicked", lambda _b: (send_astro_cfg(), ctrl.send_command("ASTRO_DARKS 10")))
 
     def on_astro_start_clicked(_b):
-        if ctrl.phone_state.get("astroActive"):
+        wiz_s = ctrl.phone_state.get("astroWizardStep", "idle")
+        if ctrl.phone_state.get("astroActive") or wiz_s != "idle":
             ctrl.send_command("ASTRO_STOP")
+        elif ctrl.phone_state.get("astroAutoMode", True):
+            ctrl.send_command("ASTRO_GUIDED_START")
         else:
             send_astro_cfg()
             ctrl.send_command("ASTRO_START")
@@ -1772,12 +1854,53 @@ def run_gui():
                 btn_focus_assist.set_active(bool(st.get("focusAssist", False)))
 
                 astro_act = bool(st.get("astroActive", False))
+                auto_m = bool(st.get("astroAutoMode", True))
+                wiz_step = st.get("astroWizardStep", "idle") or "idle"
+                wiz_cd = int(st.get("astroWizardCountdown", 0))
+
+                btn_astro_auto.set_active(auto_m)
+                btn_astro_manual.set_active(not auto_m)
+                btn_astro_auto.set_sensitive((not astro_act) and wiz_step == "idle")
+                btn_astro_manual.set_sensitive((not astro_act) and wiz_step == "idle")
+                lbl_auto_summary.set_visible(auto_m)
+                a_grid.set_visible(not auto_m)
+                a_opts.set_visible(not auto_m)
+                btn_astro_darks.set_visible(not auto_m)
+
+                stop_desc = "Till Dawn (Auto Sunrise)" if as_mode == "dawn" else (f"Clock {stop_t}" if as_mode == "clock" else as_mode)
+                lbl_auto_summary.set_markup(
+                    f"<span foreground='#38BDF8'><b>Auto Config Active:</b></span> "
+                    f"{int(st.get('astroExpMs', 8000)) / 1000.0:.1f}s • ISO {int(st.get('astroIso', 1200))} • "
+                    f"Focus ∞ • {stop_desc} • 0 MB Phone Storage"
+                )
+
+                if wiz_step == "cover_lens":
+                    wizard_card.set_visible(True)
+                    lbl_wizard_title.set_markup("<span foreground='#38BDF8'><b>Step 1 of 3: Cover the Rear Camera Lens</b></span>")
+                    lbl_wizard_body.set_text(
+                        "Place a cover, black cloth, or lay the phone flat face-down so ZERO light reaches the sensor, then click below."
+                    )
+                    btn_wizard_primary.set_label("✓ Lens Covered — Capture Darks")
+                    btn_wizard_secondary.set_label("Skip Darks")
+                elif wiz_step == "uncover_lens":
+                    wizard_card.set_visible(True)
+                    lbl_wizard_title.set_markup("<span foreground='#34D399'><b>Step 3 of 3: Uncover Lens &amp; Aim at the Sky!</b></span>")
+                    lbl_wizard_body.set_text(
+                        f"Dark frames complete! Uncover the camera lens, aim toward the night sky, and lock your tripod.\nAuto-starting Sky Capture in {wiz_cd} s..."
+                    )
+                    btn_wizard_primary.set_label(f"★ Uncovered — Start Now ({wiz_cd}s)")
+                    btn_wizard_secondary.set_label("+15s More Time")
+                else:
+                    wizard_card.set_visible(False)
+
                 btn_astro_darks.set_sensitive(not astro_act)
                 btn_focus_assist.set_sensitive(not astro_act)
                 if astro_act:
                     mm, ss = divmod(int(st.get("astroElapsedSec", 0)), 60)
                     rem_s = int(st.get("astroRemainingSec", -1))
-                    if as_mode == "dawn":
+                    if bool(st.get("astroCapturingDarks", False)):
+                        btn_astro_start.set_label(f"■ Cancel Darks ({mm:02d}:{ss:02d})")
+                    elif as_mode == "dawn":
                         btn_astro_start.set_label(f"■ Stop ({mm:02d}:{ss:02d} • Till Dawn)")
                     elif rem_s >= 0:
                         rh, rr = divmod(rem_s, 3600)
@@ -1785,8 +1908,12 @@ def run_gui():
                         btn_astro_start.set_label(f"■ Stop ({mm:02d}:{ss:02d} • Left {rh:02d}:{rm:02d}:{rs:02d})")
                     else:
                         btn_astro_start.set_label(f"■ Stop & Process ({mm:02d}:{ss:02d})")
+                elif wiz_step != "idle":
+                    btn_astro_start.set_label("■ Cancel Guided Wizard")
+                elif auto_m:
+                    btn_astro_start.set_label("★ Start Auto Astro (Guided)")
                 else:
-                    btn_astro_start.set_label("★ Start Astro Session (Sleep Mode)")
+                    btn_astro_start.set_label("★ Start Astro Session (Manual)")
 
                 chk_mirror.set_active(bool(st.get("mirror", False)))
                 chk_torch.set_active(bool(st.get("torch", False)))
@@ -1835,6 +1962,10 @@ def run_gui():
     win.show_all()
     studio_box.set_visible(False)
     astro_box.set_visible(False)
+    a_grid.set_visible(False)
+    a_opts.set_visible(False)
+    wizard_card.set_visible(False)
+    btn_astro_darks.set_visible(False)
     device_row.set_visible(False)
     update_v4l2_btn()
     ctrl.start()

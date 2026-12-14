@@ -60,6 +60,7 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
     private LinearLayout astroCard;
     private TextView astroTierText;
     private TextView astroInfoText;
+    private Button btnAstroAutoMode;
     private Button btnAstroDarks;
     private Button btnAstroClock;
     private Button btnFocusAssist;
@@ -69,6 +70,16 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
     private String lastStopAtTime = "05:15";
     private int lastDurMin = 240;
     private boolean lastAutoDawn = true;
+    private boolean lastAstroAutoMode = true;
+    private String lastWizardStep = "idle";
+
+    private FrameLayout wizardOverlay;
+    private TextView wizardStepBadge;
+    private TextView wizardTitleText;
+    private TextView wizardBodyText;
+    private Button wizardPrimaryBtn;
+    private Button wizardSecondaryBtn;
+    private Button wizardCancelBtn;
 
     private Button btnFlip;
     private Button btnRotate;
@@ -81,7 +92,7 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
     private int lastStreamW = 1920;
     private int lastStreamH = 1080;
     private boolean updatingUiFromState = false;
-    private boolean prevAstroActive = false;
+    private boolean prevAstroSkyActive = false;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final Runnable autoDimRunnable = () -> setDimMode(true);
 
@@ -420,6 +431,10 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
         );
         atrLp.bottomMargin = dp(8);
 
+        btnAstroAutoMode = makeActionButton("✨ Auto", "#0284C7");
+        btnAstroAutoMode.setOnClickListener(v -> {
+            if (service != null) service.setAstroAutoMode(!lastAstroAutoMode);
+        });
         btnAstroDarks = makeActionButton("10 Darks", "#334155");
         btnAstroDarks.setOnClickListener(v -> {
             if (service != null) service.startAstroCapture(true, 10);
@@ -433,6 +448,7 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
         btnBatteryUnrestrict = makeActionButton("Unrestrict", "#1E293B");
         btnBatteryUnrestrict.setOnClickListener(v -> openBatteryOptimizationSettings());
 
+        addWeighted(astroToolRow, btnAstroAutoMode);
         addWeighted(astroToolRow, btnAstroDarks);
         addWeighted(astroToolRow, btnAstroClock);
         addWeighted(astroToolRow, btnFocusAssist);
@@ -441,7 +457,7 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
 
         btnAstroStart = new Button(this);
         btnAstroStart.setAllCaps(false);
-        btnAstroStart.setText("★  START ASTRO SESSION (SLEEP MODE)");
+        btnAstroStart.setText("★  START AUTO ASTRO (GUIDED)");
         btnAstroStart.setTextColor(Color.WHITE);
         btnAstroStart.setTypeface(Typeface.DEFAULT_BOLD);
         btnAstroStart.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
@@ -562,6 +578,98 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
                 return insets;
             });
         }
+
+        // 3.5 Guided Auto Astro Wizard Overlay
+        wizardOverlay = new FrameLayout(this);
+        wizardOverlay.setBackgroundColor(Color.parseColor("#CC050A14"));
+        wizardOverlay.setVisibility(View.GONE);
+        wizardOverlay.setClickable(true);
+
+        LinearLayout wizardCard = new LinearLayout(this);
+        wizardCard.setOrientation(LinearLayout.VERTICAL);
+        wizardCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        wizardCard.setBackground(makePill("#F00F172A", 24));
+        wizardCard.setPadding(dp(22), dp(22), dp(22), dp(20));
+
+        wizardStepBadge = new TextView(this);
+        wizardStepBadge.setText("STEP 1 OF 3 • CALIBRATION");
+        wizardStepBadge.setTextColor(Color.parseColor("#38BDF8"));
+        wizardStepBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        wizardStepBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        wizardStepBadge.setPadding(dp(12), dp(4), dp(12), dp(4));
+        wizardStepBadge.setBackground(makePill("#1E293B", 12));
+        wizardCard.addView(wizardStepBadge, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+
+        wizardTitleText = new TextView(this);
+        wizardTitleText.setText("Cover the Rear Camera Lens");
+        wizardTitleText.setTextColor(Color.WHITE);
+        wizardTitleText.setTypeface(Typeface.DEFAULT_BOLD);
+        wizardTitleText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
+        wizardTitleText.setGravity(Gravity.CENTER);
+        wizardTitleText.setPadding(0, dp(12), 0, dp(8));
+        wizardCard.addView(wizardTitleText);
+
+        wizardBodyText = new TextView(this);
+        wizardBodyText.setText("Cover the lens completely so zero light enters.");
+        wizardBodyText.setTextColor(Color.parseColor("#CBD5E1"));
+        wizardBodyText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        wizardBodyText.setGravity(Gravity.CENTER);
+        wizardBodyText.setPadding(0, 0, 0, dp(16));
+        wizardCard.addView(wizardBodyText);
+
+        wizardPrimaryBtn = new Button(this);
+        wizardPrimaryBtn.setAllCaps(false);
+        wizardPrimaryBtn.setText("✓  Lens Covered — Capture 10 Darks");
+        wizardPrimaryBtn.setTextColor(Color.WHITE);
+        wizardPrimaryBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        wizardPrimaryBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        wizardPrimaryBtn.setBackground(makePill("#0284C7", 24));
+        wizardPrimaryBtn.setOnClickListener(v -> {
+            if (service == null) return;
+            if ("cover_lens".equals(lastWizardStep)) {
+                service.wizardConfirmCovered();
+            } else if ("uncover_lens".equals(lastWizardStep)) {
+                service.wizardConfirmUncovered();
+            }
+        });
+        LinearLayout.LayoutParams wpLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(50)
+        );
+        wpLp.bottomMargin = dp(10);
+        wizardCard.addView(wizardPrimaryBtn, wpLp);
+
+        LinearLayout wizardSubRow = new LinearLayout(this);
+        wizardSubRow.setOrientation(LinearLayout.HORIZONTAL);
+        wizardSecondaryBtn = makeActionButton("Skip Darks", "#334155");
+        wizardSecondaryBtn.setOnClickListener(v -> {
+            if (service == null) return;
+            if ("cover_lens".equals(lastWizardStep)) {
+                service.wizardSkipDarks();
+            } else if ("uncover_lens".equals(lastWizardStep)) {
+                service.wizardExtendCountdown();
+            }
+        });
+        wizardCancelBtn = makeActionButton("Cancel", "#7F1D1D");
+        wizardCancelBtn.setOnClickListener(v -> {
+            if (service != null) service.wizardCancel();
+        });
+        addWeighted(wizardSubRow, wizardSecondaryBtn);
+        addWeighted(wizardSubRow, wizardCancelBtn);
+        wizardCard.addView(wizardSubRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40)
+        ));
+
+        FrameLayout.LayoutParams wcLp = new FrameLayout.LayoutParams(
+                dp(340), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER
+        );
+        wcLp.setMargins(dp(16), dp(16), dp(16), dp(16));
+        wizardOverlay.addView(wizardCard, wcLp);
+        root.addView(wizardOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+        ));
 
         // 4. Pure Black OLED Saver Overlay (tap anywhere to wake)
         dimOverlay = new FrameLayout(this);
@@ -693,20 +801,28 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
             astroCard.setVisibility(isAstroMode ? View.VISIBLE : View.GONE);
             btnRes.setVisibility(isWebcamMode ? View.VISIBLE : View.GONE);
 
-            if (st.astroActive && !prevAstroActive) {
+            boolean skyActiveNow = st.astroActive && !st.astroCapturingDarks;
+            if (skyActiveNow && !prevAstroSkyActive) {
                 uiHandler.removeCallbacks(autoDimRunnable);
                 uiHandler.postDelayed(autoDimRunnable, 5000);
-            } else if (!st.astroActive && prevAstroActive) {
+            } else if (!skyActiveNow && prevAstroSkyActive) {
                 uiHandler.removeCallbacks(autoDimRunnable);
                 setDimMode(false);
             }
-            prevAstroActive = st.astroActive;
+            prevAstroSkyActive = skyActiveNow;
 
             if (isAstroMode) {
                 lastClockMode = st.astroAutoStopMode != null ? st.astroAutoStopMode : "clock";
                 lastStopAtTime = st.astroStopAtTime != null ? st.astroStopAtTime : "05:15";
                 lastDurMin = st.astroDurationMin;
                 lastAutoDawn = st.astroAutoStopDawn;
+                lastAstroAutoMode = st.astroAutoMode;
+                lastWizardStep = st.astroWizardStep != null ? st.astroWizardStep : "idle";
+
+                btnAstroAutoMode.setText(st.astroAutoMode ? "✨ Auto" : "⚙ Manual");
+                btnAstroAutoMode.setBackground(makePill(st.astroAutoMode ? "#0284C7" : "#475569", 12));
+                btnAstroAutoMode.setEnabled(!st.astroActive && "idle".equals(lastWizardStep));
+                btnAstroDarks.setVisibility(st.astroAutoMode ? View.GONE : View.VISIBLE);
 
                 String clockLabel;
                 if ("dawn".equals(lastClockMode)) {
@@ -751,31 +867,67 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
                     }
                     astroInfoText.setText(String.format(Locale.US,
                             "%s%s • Sent: %d • Phone: 0 MB",
-                            st.astroStatusMsg, leftInfo, st.astroSent));
-                    btnAstroStart.setText("■  STOP & PROCESS ON LAPTOP");
+                            st.astroCapturingDarks ? ("Keep Lens Covered! " + st.astroStatusMsg) : st.astroStatusMsg,
+                            leftInfo, st.astroSent));
+                    btnAstroStart.setText(st.astroCapturingDarks
+                            ? "■  CANCEL DARK CALIBRATION"
+                            : "■  STOP & PROCESS ON LAPTOP");
                     btnAstroStart.setBackground(makePill("#B91C1C", 24));
                     btnAstroDarks.setEnabled(false);
                     btnAstroClock.setEnabled(false);
                     btnFocusAssist.setEnabled(false);
                 } else {
                     statusBadge.setText(String.format(Locale.US,
-                            "ASTRO READY • %s %.1fs ISO %d",
+                            "%s • %s %.1fs ISO %d",
+                            st.astroAutoMode ? "AUTO ASTRO" : "ASTRO MANUAL",
                             st.astroSubMode.toUpperCase(Locale.US), st.astroExpMs / 1000.0, st.astroIso));
                     statusBadge.setBackground(makePill("#0284C7", 20));
                     astroInfoText.setText(String.format(Locale.US,
-                            "Auto-Stop: %s%s • Focus=%.2f %s",
-                            "dawn".equals(lastClockMode) ? "Till Dawn (Auto Sunrise)" : clockLabel,
+                            "%sStop: %s%s • Focus=%.2f %s",
+                            st.astroAutoMode ? "Guided Auto • " : "",
+                            "dawn".equals(lastClockMode) ? "Till Dawn (Auto)" : clockLabel,
                             (!"dawn".equals(lastClockMode) && st.astroAutoStopDawn) ? " + Dawn Guard" : "",
                             st.astroFocusDist,
                             st.astroFocusDist <= 0.01f ? "(Infinity ∞)" : "(Manual)"));
-                    btnAstroStart.setText("★  START ASTRO SESSION (SLEEP MODE)");
+                    btnAstroStart.setText(st.astroAutoMode
+                            ? "★  START AUTO ASTRO (GUIDED)"
+                            : "★  START ASTRO SESSION (MANUAL)");
                     btnAstroStart.setBackground(makePill("#0284C7", 24));
                     btnAstroDarks.setEnabled(true);
                     btnAstroClock.setEnabled(true);
                     btnFocusAssist.setEnabled(true);
                 }
                 btnFocusAssist.setBackground(makePill(st.focusAssist ? "#0284C7" : "#1E293B", 12));
+
+                if ("cover_lens".equals(lastWizardStep)) {
+                    wizardOverlay.setVisibility(View.VISIBLE);
+                    wizardStepBadge.setText("STEP 1 OF 3 • DARK CALIBRATION");
+                    wizardStepBadge.setTextColor(Color.parseColor("#38BDF8"));
+                    wizardTitleText.setText("Cover the Rear Camera Lens");
+                    wizardBodyText.setText(String.format(Locale.US,
+                            "Place a cap, black cloth, or lay phone face-down on a dark surface so ZERO light enters the lens.\n\nAuto Config Ready: %.1fs • ISO %d • Infinity ∞ • %s",
+                            st.astroExpMs / 1000.0, st.astroIso,
+                            "dawn".equals(lastClockMode) ? "Till Dawn" : clockLabel));
+                    wizardPrimaryBtn.setText("✓  Lens Covered — Capture Darks");
+                    wizardPrimaryBtn.setBackground(makePill("#0284C7", 24));
+                    wizardSecondaryBtn.setText("Skip Darks");
+                } else if ("uncover_lens".equals(lastWizardStep)) {
+                    wizardOverlay.setVisibility(View.VISIBLE);
+                    wizardStepBadge.setText("STEP 3 OF 3 • READY FOR NIGHT SKY");
+                    wizardStepBadge.setTextColor(Color.parseColor("#34D399"));
+                    wizardTitleText.setText("Uncover Lens & Aim at the Sky!");
+                    wizardBodyText.setText(String.format(Locale.US,
+                            "Dark frames finished! Remove the lens cover carefully, frame the night sky on your tripod, then tap below.\n\nAuto-starting Sky Capture in %d s...",
+                            st.astroWizardCountdown));
+                    wizardPrimaryBtn.setText(String.format(Locale.US,
+                            "★  Uncovered — Start Now (%ds)", st.astroWizardCountdown));
+                    wizardPrimaryBtn.setBackground(makePill("#059669", 24));
+                    wizardSecondaryBtn.setText("+15s More Time");
+                } else {
+                    wizardOverlay.setVisibility(View.GONE);
+                }
             } else if (is4kMode) {
+                wizardOverlay.setVisibility(View.GONE);
                 String oisTag = st.hasOis ? " • OIS ON" : "";
                 if (st.studioRecording) {
                     long mm = st.recSec / 60;
@@ -808,6 +960,7 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
                     btnRecord4k.setEnabled(true);
                 }
             } else {
+                wizardOverlay.setVisibility(View.GONE);
                 if (st.connectedClients > 0) {
                     statusBadge.setText(String.format(Locale.US,
                             "LIVE WEBCAM • %dx%d %dfps", st.width, st.height, st.fps));

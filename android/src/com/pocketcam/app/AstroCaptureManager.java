@@ -107,9 +107,11 @@ public class AstroCaptureManager {
     }
 
     public static class AstroConfig {
+        public boolean autoMode = true;
+        public boolean initialPresetApplied = false;
         public String subMode = "overnight"; // "overnight" | "photo" | "timelapse"
-        public int iso = 1600;
-        public int exposureMs = 6000;
+        public int iso = 1200;
+        public int exposureMs = 8000;
         public float focusDist = 0.0f; // 0.0f = optical infinity
         public int targetFrames = 150;
         public int burstSize = 2;
@@ -123,6 +125,26 @@ public class AstroCaptureManager {
         public boolean starTrails = true;
         public boolean psfSharpen = true;
         public int darkCount = 10;
+
+        public void applyAutoPreset(AstroCapabilities caps) {
+            int rawIso = (caps.tier == 1) ? 1200 : 1600;
+            iso = Math.max(caps.isoMin, Math.min(caps.isoMax, rawIso));
+            double npfVal = caps.npfRecSec > 0.1f ? caps.npfRecSec : 8.0;
+            double targetSec = Math.min(8.0, Math.max(2.0, Math.round(npfVal * 0.67 * 2.0) / 2.0));
+            exposureMs = (int) Math.round(targetSec * 1000.0);
+            focusDist = 0.0f;
+            burstSize = 2;
+            intervalSec = 0;
+            keepRaw = false;
+            starTrails = true;
+            psfSharpen = true;
+            darkCount = 10;
+            if (!"clock".equals(autoStopMode) && !"timer".equals(autoStopMode) && !"frames".equals(autoStopMode)) {
+                autoStopMode = "dawn";
+                autoStopDawn = true;
+            }
+            clampTo(caps);
+        }
 
         public void clampTo(AstroCapabilities caps) {
             iso = Math.max(caps.isoMin, Math.min(caps.isoMax, iso));
@@ -138,6 +160,15 @@ public class AstroCaptureManager {
 
         public void applyJson(JSONObject obj, AstroCapabilities caps) {
             if (obj == null) return;
+            boolean switchedToAuto = false;
+            if (obj.has("autoMode")) {
+                boolean nextAuto = obj.optBoolean("autoMode", autoMode);
+                switchedToAuto = nextAuto && !autoMode;
+                autoMode = nextAuto;
+            }
+            if (switchedToAuto && !obj.has("exposureMs") && !obj.has("iso")) {
+                applyAutoPreset(caps);
+            }
             String sm = obj.optString("subMode", subMode).toLowerCase(Locale.US);
             if ("overnight".equals(sm) || "photo".equals(sm) || "timelapse".equals(sm)) {
                 subMode = sm;
@@ -482,8 +513,11 @@ public class AstroCaptureManager {
                 }
             }
         }
-        // On initial probe or out-of-range config, adopt NPF recommendation safely
-        if (config.exposureMs > probed.expMaxMs() || config.exposureMs < probed.expMinMs()) {
+        // On initial probe (in Auto mode) or out-of-range config, adopt optimal Astro preset
+        if (config.autoMode && !config.initialPresetApplied) {
+            config.applyAutoPreset(probed);
+            config.initialPresetApplied = true;
+        } else if (config.exposureMs > probed.expMaxMs() || config.exposureMs < probed.expMinMs()) {
             config.exposureMs = Math.round(probed.npfRecSec * 1000.0f);
         }
         config.clampTo(probed);
