@@ -34,7 +34,11 @@ import android.view.Surface;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
@@ -47,6 +51,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.Deflater;
+import java.util.zip.DeflaterOutputStream;
 
 /**
  * Pure Dumb-Sensor Astrophotography Capture Controller.
@@ -196,7 +201,7 @@ public class AstroCaptureManager {
 
     private final HandlerThread readerThread;
     private final Handler readerHandler;
-    private final ExecutorService compressWorkers = Executors.newFixedThreadPool(2);
+    private final ExecutorService compressWorkers = Executors.newSingleThreadExecutor();
 
     private volatile AstroCapabilities caps = new AstroCapabilities();
     private final AstroConfig config = new AstroConfig();
@@ -783,6 +788,7 @@ public class AstroCaptureManager {
         final byte pktType = (tier == 1) ? (isDark ? (byte) 'K' : (byte) 'R') : (byte) 'Y';
 
         compressWorkers.execute(() -> {
+            File pktFile = null;
             try {
                 JSONObject mJson = new JSONObject();
                 mJson.put("frameIndex", idx);
@@ -826,35 +832,45 @@ public class AstroCaptureManager {
                 }
 
                 byte[] jsonBytes = mJson.toString().getBytes(StandardCharsets.UTF_8);
-                byte[] bodyBytes = (tier == 1) ? zlibCompressFast(pi.data) : pi.data;
+                byte[] rawData = pi.data;
+                pktFile = spoolManager.allocateAstroTempFile();
 
-                ByteBuffer outBuf = ByteBuffer.allocate(4 + jsonBytes.length + bodyBytes.length);
-                outBuf.putInt(jsonBytes.length);
-                outBuf.put(jsonBytes);
-                outBuf.put(bodyBytes);
+                try (DataOutputStream dos = new DataOutputStream(
+                        new BufferedOutputStream(new FileOutputStream(pktFile), 65536))) {
+                    dos.writeInt(jsonBytes.length);
+                    dos.write(jsonBytes);
+                    dos.flush();
+                    if (tier == 1) {
+                        Deflater def = new Deflater(Deflater.BEST_SPEED);
+                        DeflaterOutputStream defOut = new DeflaterOutputStream(dos, def, 65536);
+                        try {
+                            int off = 0;
+                            while (off < rawData.length) {
+                                int chunk = Math.min(262144, rawData.length - off);
+                                defOut.write(rawData, off, chunk);
+                                off += chunk;
+                            }
+                            defOut.finish();
+                            defOut.flush();
+                        } finally {
+                            def.end();
+                        }
+                    } else {
+                        dos.write(rawData);
+                        dos.flush();
+                    }
+                }
 
-                spoolManager.submitAstroPacket(pktType, meta.timestampNs, outBuf.array());
-                Log.i(TAG, "Dispatched Astro packet type=" + (char) pktType + " idx=" + idx + " bytes=" + outBuf.capacity());
-            } catch (Exception e) {
-                Log.e(TAG, "Failed packing astro frame", e);
+                long pktLen = pktFile.length();
+                spoolManager.submitAstroFile(pktType, meta.timestampNs, pktFile);
+                Log.i(TAG, "Dispatched Astro file type=" + (char) pktType + " idx=" + idx + " bytes=" + pktLen);
+            } catch (Throwable t) {
+                Log.e(TAG, "Failed packing astro frame", t);
+                if (pktFile != null) pktFile.delete();
             } finally {
                 inFlightFrames.decrementAndGet();
             }
         });
-    }
-
-    private static byte[] zlibCompressFast(byte[] raw) {
-        Deflater def = new Deflater(Deflater.BEST_SPEED);
-        def.setInput(raw);
-        def.finish();
-        ByteArrayOutputStream baos = new ByteArrayOutputStream(raw.length / 2);
-        byte[] tmp = new byte[65536];
-        while (!def.finished()) {
-            int n = def.deflate(tmp);
-            if (n > 0) baos.write(tmp, 0, n);
-        }
-        def.end();
-        return baos.toByteArray();
     }
 
     private CaptureMeta extractCaptureMeta(long ts, TotalCaptureResult res) {

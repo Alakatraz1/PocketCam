@@ -461,8 +461,8 @@ public class CameraStreamerService extends Service {
     public void setFocusAssist(boolean enabled) {
         cameraHandler.post(() -> {
             focusAssist = enabled;
-            if (cameraDevice != null && encoderRunning) {
-                createCaptureSessionInternal();
+            if (cameraDevice != null && captureSession != null && (astroManager == null || !astroManager.isActive())) {
+                applyDynamicParameters();
             }
             broadcastState();
         });
@@ -730,6 +730,7 @@ public class CameraStreamerService extends Service {
         if (astroManager.isActive() || spoolManager.isRecording() || spoolManager.isDraining()) {
             return;
         }
+        focusAssist = false;
         stopEncoderOnlyInternal();
         closeStudioReaderInternal();
         if (astroManager.prepareSession(darks, darkCountOverride)) {

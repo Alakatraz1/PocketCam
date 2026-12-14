@@ -232,6 +232,26 @@ public class StudioSpoolManager {
         return seq;
     }
 
+    public File allocateAstroTempFile() {
+        return new File(spoolDir, "astro_" + System.nanoTime() + ".pkt");
+    }
+
+    public int submitAstroFile(byte packetType, long timestampNs, File pktFile) {
+        if (!recording || pktFile == null || !pktFile.exists() || pktFile.length() <= 0) {
+            if (pktFile != null) pktFile.delete();
+            return -1;
+        }
+        int seq = capturedFrames.incrementAndGet();
+        EncodedItem item = new EncodedItem(packetType, seq, timestampNs, null, pktFile);
+        encodedCount.incrementAndGet();
+        synchronized (orderLock) {
+            orderedVideoMap.put(seq, item);
+            orderLock.notifyAll();
+        }
+        notifyProgress();
+        return seq;
+    }
+
     public synchronized void stopAstroSession() {
         if (!recording) return;
         recording = false;
@@ -509,20 +529,35 @@ public class StudioSpoolManager {
                     byte[] payload = nextItem.ramData;
                     if (payload != null) {
                         ramBytesInFlight.addAndGet(-payload.length);
-                    } else if (nextItem.overflowFile != null) {
-                        payload = readAllBytes(nextItem.overflowFile);
-                        nextItem.overflowFile.delete(); // Auto-clean overflow file immediately!
-                    }
-
-                    if (payload != null && payload.length > 0) {
-                        out.writeByte(nextItem.packetType);
-                        out.writeLong(nextItem.timestampNs);
-                        out.writeInt(payload.length);
-                        out.write(payload);
-                        int sf = sentFrames.incrementAndGet();
-                        if (sf % 5 == 0 || nextItem.packetType != (byte) 'F') {
-                            notifyProgress();
+                        if (payload.length > 0) {
+                            out.writeByte(nextItem.packetType);
+                            out.writeLong(nextItem.timestampNs);
+                            out.writeInt(payload.length);
+                            out.write(payload);
+                            int sf = sentFrames.incrementAndGet();
+                            if (sf % 5 == 0 || nextItem.packetType != (byte) 'F') {
+                                notifyProgress();
+                            }
                         }
+                    } else if (nextItem.overflowFile != null && nextItem.overflowFile.exists()) {
+                        long fLen = nextItem.overflowFile.length();
+                        if (fLen > 0 && fLen <= Integer.MAX_VALUE) {
+                            out.writeByte(nextItem.packetType);
+                            out.writeLong(nextItem.timestampNs);
+                            out.writeInt((int) fLen);
+                            byte[] xfer = new byte[65536];
+                            try (FileInputStream fis = new FileInputStream(nextItem.overflowFile)) {
+                                int nRead;
+                                while ((nRead = fis.read(xfer)) > 0) {
+                                    out.write(xfer, 0, nRead);
+                                }
+                            }
+                            int sf = sentFrames.incrementAndGet();
+                            if (sf % 5 == 0 || nextItem.packetType != (byte) 'F') {
+                                notifyProgress();
+                            }
+                        }
+                        nextItem.overflowFile.delete(); // Auto-clean spool file immediately with 0 heap spike!
                     }
                 }
 
