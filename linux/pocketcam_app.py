@@ -24,6 +24,7 @@ BIN_DIR = ROOT_DIR / "bin"
 DIST_DIR = ROOT_DIR / "dist"
 VIDEOS_DIR = Path(os.environ.get("POCKETCAM_VIDEOS_DIR", str(ROOT_DIR / "videos")))
 ASTRO_DIR = VIDEOS_DIR / "astro"
+SOCIAL_DIR = ROOT_DIR / "social_upload"
 VENV_PYTHON = ROOT_DIR / ".venv" / "bin" / "python3"
 ASTRO_PROCESSOR = ROOT_DIR / "linux" / "astro_processor.py"
 
@@ -830,7 +831,16 @@ class StreamController:
             pct=2,
             received_frames=frame_count,
         )
-        cmd = [py_bin, str(ASTRO_PROCESSOR), "--session-dir", str(spool_dir), "--out-dir", str(ASTRO_DIR)]
+        cmd = [
+            py_bin,
+            str(ASTRO_PROCESSOR),
+            "--session-dir",
+            str(spool_dir),
+            "--out-dir",
+            str(ASTRO_DIR),
+            "--social-dir",
+            str(SOCIAL_DIR),
+        ]
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -843,6 +853,7 @@ class StreamController:
             last_photo_path = ""
             last_video_path = ""
             last_trails_path = ""
+            has_social = False
             if proc.stdout:
                 for line in proc.stdout:
                     s = line.strip()
@@ -858,6 +869,7 @@ class StreamController:
                             last_photo_path = outs.get("jpg", "") or ""
                             last_video_path = outs.get("timelapseMp4", "") or ""
                             last_trails_path = outs.get("starTrailsJpg", "") or ""
+                            has_social = any(k in outs for k in ("socialPhoto", "socialVideo", "socialTrails"))
                             last_out_path = last_photo_path or last_video_path or last_trails_path or outs.get("masterDark") or ""
                         except Exception:
                             pass
@@ -874,8 +886,10 @@ class StreamController:
                 parts_ready.append("4K Timelapse")
             if last_trails_path:
                 parts_ready.append("Star-Trails")
+            if has_social:
+                parts_ready.append("Social Ready")
             if parts_ready:
-                done_msg = f"Astro complete! {' + '.join(parts_ready)} ready in {ASTRO_DIR.name}/"
+                done_msg = f"Astro complete! {' + '.join(parts_ready)} ready"
             else:
                 done_msg = f"Astro complete! Saved to {Path(last_out_path).name if last_out_path else ASTRO_DIR}"
             self._emit_astro_event(
@@ -1552,7 +1566,8 @@ def run_gui():
     btn_astro_photo = Gtk.Button(label="★ Photo")
     btn_astro_video = Gtk.Button(label="▶ 4K Video")
     btn_astro_trails = Gtk.Button(label="☄ Star-Trails")
-    btn_astro_folder = Gtk.Button(label="Open Folder")
+    btn_astro_folder = Gtk.Button(label="Raw")
+    btn_astro_social = Gtk.Button(label="Social")
 
     def _latest_match(pattern: str) -> str:
         if not ASTRO_DIR.exists():
@@ -1571,6 +1586,7 @@ def run_gui():
     a_out_btns.pack_start(btn_astro_video, True, True, 0)
     a_out_btns.pack_start(btn_astro_trails, True, True, 0)
     a_out_btns.pack_start(btn_astro_folder, False, False, 0)
+    a_out_btns.pack_start(btn_astro_social, False, False, 0)
     astro_box.pack_start(a_out_btns, False, False, 0)
 
     vbox.pack_start(astro_box, False, False, 0)
@@ -1821,6 +1837,12 @@ def run_gui():
         "clicked",
         lambda _b: subprocess.Popen(["xdg-open", str(ASTRO_DIR)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
     )
+
+    def _open_social_dir(_b):
+        SOCIAL_DIR.mkdir(parents=True, exist_ok=True)
+        subprocess.Popen(["xdg-open", str(SOCIAL_DIR)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    btn_astro_social.connect("clicked", _open_social_dir)
 
     def _open_astro_path(key: str):
         outp = ctrl.astro_status.get(key, "")

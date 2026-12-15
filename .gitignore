@@ -17,3 +17,7 @@ __pycache__/
 
 # Social media posters & reels
 /content_to_post/
+
+# Social-media ready exports (Instagram/Reels/LinkedIn/X)
+/social_upload/*
+!/social_upload/.gitkeep

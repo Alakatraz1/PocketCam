@@ -49,7 +49,7 @@ from typing import Any, Optional
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 from scipy import ndimage
 from scipy.interpolate import RBFInterpolator
 from scipy.signal import savgol_filter
@@ -2094,6 +2094,88 @@ def collect_session_files(session_dir: Path) -> tuple[dict[str, Any], list[Path]
     return session_meta, light_paths, dark_paths
 
 
+def export_social_image(src_path: Path, dst_path: Path, max_long_edge: int = 1440) -> Path:
+    """
+    Re-encode high-res Astro image for Instagram/LinkedIn/X without platform crunch:
+    Lanczos downscale to max 1440 px long edge, micro star-preserving sharpen,
+    and progressive 4:4:4 JPEG q=88 so social CDNs keep crisp stars with minimal blocking.
+    """
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(src_path) as im:
+        rgb = im.convert("RGB")
+        w, h = rgb.size
+        long_edge = max(w, h)
+        if long_edge > max_long_edge:
+            scale = max_long_edge / float(long_edge)
+            nw = max(2, int(round(w * scale / 2.0) * 2))
+            nh = max(2, int(round(h * scale / 2.0) * 2))
+            rgb = rgb.resize((nw, nh), Image.Resampling.LANCZOS)
+        rgb = rgb.filter(ImageFilter.UnsharpMask(radius=0.8, percent=45, threshold=2))
+        rgb.save(str(dst_path), format="JPEG", quality=88, subsampling=0, optimize=True, progressive=True)
+    return dst_path
+
+
+def export_social_video(src_mp4: Path, dst_mp4: Path) -> Path:
+    """
+    Master 4K Astro timelapse into compact, visually lossless 1080p-fit MP4 using
+    dark-scene adaptive quantization (aq-mode=3) and strict H.264 High@4.1 BT.709 specs
+    so Instagram Reels & social platforms keep stars clean without heavy re-encoding.
+    """
+    dst_mp4.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = dst_mp4.with_name(f".tmp_{dst_mp4.name}")
+    vf = (
+        "scale=w='min(1920,iw)':h='min(1080,ih)':"
+        "force_original_aspect_ratio=decrease:flags=lanczos,"
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+    )
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(src_mp4),
+        "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+        "-map", "0:v:0", "-map", "1:a:0", "-shortest",
+        "-vf", vf,
+        "-c:v", "libx264", "-preset", "slow", "-crf", "18",
+        "-maxrate", "12M", "-bufsize", "24M",
+        "-profile:v", "high", "-level", "4.1", "-pix_fmt", "yuv420p",
+        "-x264-params", "aq-mode=3:aq-strength=1.1:deblock=-1,-1",
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+        "-c:a", "aac", "-b:a", "128k",
+        "-movflags", "+faststart",
+        str(tmp_out),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0 or not tmp_out.exists():
+        if tmp_out.exists():
+            tmp_out.unlink()
+        raise RuntimeError(f"Social video encode failed: {res.stderr.strip() or 'ffmpeg error'}")
+    shutil.move(str(tmp_out), str(dst_mp4))
+    return dst_mp4
+
+
+def export_social_package(outputs: dict[str, Any], social_dir: Path, session_id: str) -> dict[str, str]:
+    """Generate compressed, upload-ready Photo, Star-Trails, and Video inside social_upload/."""
+    social_dir.mkdir(parents=True, exist_ok=True)
+    emit_progress(98, f"Mastering social-media ready exports in {social_dir.name}/...")
+    social_outs: dict[str, str] = {}
+
+    jpg_p = outputs.get("jpg")
+    if jpg_p and Path(jpg_p).exists():
+        out_jpg = export_social_image(Path(jpg_p), social_dir / f"PocketCam_Astro_{session_id}_social.jpg")
+        social_outs["socialPhoto"] = str(out_jpg)
+
+    trails_p = outputs.get("starTrailsJpg")
+    if trails_p and Path(trails_p).exists():
+        out_tr = export_social_image(Path(trails_p), social_dir / f"PocketCam_StarTrails_{session_id}_social.jpg")
+        social_outs["socialTrails"] = str(out_tr)
+
+    vid_p = outputs.get("timelapseMp4")
+    if vid_p and Path(vid_p).exists():
+        out_vid = export_social_video(Path(vid_p), social_dir / f"PocketCam_AstroTimelapse_{session_id}_social.mp4")
+        social_outs["socialVideo"] = str(out_vid)
+
+    return social_outs
+
+
 def process_session(
     session_dir: Path,
     out_dir: Path,
@@ -2101,6 +2183,8 @@ def process_session(
     keep_raw: Optional[bool] = None,
     star_trails: Optional[bool] = None,
     psf_sharpen: Optional[bool] = None,
+    social_dir: Optional[Path] = None,
+    skip_social: bool = False,
 ) -> dict[str, Any]:
     session_meta, light_paths, dark_paths = collect_session_files(session_dir)
     session_id = str(session_meta.get("sessionId") or time.strftime("%Y%m%d_%H%M%S"))
@@ -2186,6 +2270,18 @@ def process_session(
         shutil.rmtree(work_dir, ignore_errors=True)
 
     # Auto-clean incoming raw sub-frames only after outputs exist and are valid
+    if not skip_social and mode != "darks":
+        target_social = social_dir if social_dir is not None else (Path(__file__).resolve().parent.parent / "social_upload")
+        try:
+            social_outs = export_social_package(summary.get("outputs", {}), target_social, session_id)
+            if social_outs:
+                summary["outputs"].update(social_outs)
+                rep_path_str = summary.get("outputs", {}).get("report")
+                if rep_path_str and Path(rep_path_str).exists():
+                    Path(rep_path_str).write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        except Exception as e:
+            print(f"[social] Warning: social mastering failed ({e})", flush=True)
+
     if not keep_raw and mode != "darks":
         has_valid_out = any(
             Path(p).exists() and Path(p).stat().st_size > 1024
@@ -2199,20 +2295,51 @@ def process_session(
 
 
 def main() -> int:
+    default_social = Path(__file__).resolve().parent.parent / "social_upload"
     parser = argparse.ArgumentParser(description="PocketCam Scientific Astrophotography Processor")
     parser.add_argument("--session-dir", type=Path, help="Incoming raw session directory")
     parser.add_argument("--out-dir", type=Path, default=Path.cwd() / "videos" / "astro", help="Output directory")
+    parser.add_argument("--social-dir", type=Path, default=default_social, help="Social-media upload export directory")
     parser.add_argument("--mode", default="auto", choices=["auto", "photo", "overnight_photo", "timelapse", "overnight", "darks"])
     parser.add_argument("--keep-raw", action="store_true", help="Keep incoming raw frames after processing")
     parser.add_argument("--no-star-trails", action="store_true", help="Skip bonus Star-Trails composite")
     parser.add_argument("--no-psf", action="store_true", help="Skip subtle empirical PSF sharpening")
+    parser.add_argument("--no-social", action="store_true", help="Skip automatic social_upload mastering stage")
     parser.add_argument("--restretch", type=Path, help="Re-stretch an existing *_linear.tiff file")
     parser.add_argument("--beta", type=float, default=None, help="Custom asinh beta for --restretch")
+    parser.add_argument("--export-social-session", help="Export social-media copies of an existing rendered session ID")
     args = parser.parse_args()
 
     if args.restretch:
         res = restretch_linear_tiff(args.restretch, args.out_dir, beta=args.beta)
         print(json.dumps(res, indent=2))
+        return 0
+
+    if args.export_social_session:
+        sid = args.export_social_session.strip()
+        outs: dict[str, Any] = {}
+        p_jpg = args.out_dir / f"PocketCam_Astro_{sid}_final.jpg"
+        p_tr = args.out_dir / f"PocketCam_StarTrails_{sid}.jpg"
+        p_vid = args.out_dir / f"PocketCam_AstroTimelapse_{sid}.mp4"
+        if p_jpg.exists():
+            outs["jpg"] = str(p_jpg)
+        if p_tr.exists():
+            outs["starTrailsJpg"] = str(p_tr)
+        if p_vid.exists():
+            outs["timelapseMp4"] = str(p_vid)
+        if not outs:
+            print(f"Error: No rendered astro files found for session {sid} in {args.out_dir}", file=sys.stderr)
+            return 1
+        social_outs = export_social_package(outs, args.social_dir, sid)
+        rep_p = args.out_dir / f"PocketCam_Astro_{sid}_report.json"
+        if rep_p.exists():
+            try:
+                rep_obj = json.loads(rep_p.read_text(encoding="utf-8"))
+                rep_obj.setdefault("outputs", {}).update(social_outs)
+                rep_p.write_text(json.dumps(rep_obj, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+        print(json.dumps({"ok": True, "socialOutputs": social_outs}, indent=2), flush=True)
         return 0
 
     if not args.session_dir or not args.session_dir.exists():
@@ -2226,6 +2353,8 @@ def main() -> int:
         keep_raw=True if args.keep_raw else None,
         star_trails=False if args.no_star_trails else None,
         psf_sharpen=False if args.no_psf else None,
+        social_dir=args.social_dir,
+        skip_social=args.no_social,
     )
     print(json.dumps({"ok": True, "outputs": res.get("outputs", {})}), flush=True)
     return 0
