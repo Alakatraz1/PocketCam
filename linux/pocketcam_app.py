@@ -28,6 +28,95 @@ SOCIAL_DIR = ROOT_DIR / "social_upload"
 VENV_PYTHON = ROOT_DIR / ".venv" / "bin" / "python3"
 ASTRO_PROCESSOR = ROOT_DIR / "linux" / "astro_processor.py"
 
+
+def format_bytes(n: int) -> str:
+    """Format byte counts into a concise human-readable string."""
+    val = float(max(0, n))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            if unit in ("B", "KB"):
+                return f"{int(round(val))} {unit}"
+            return f"{val:.1f} {unit}" if val >= 10 else f"{val:.2f} {unit}"
+        val /= 1024.0
+    return f"{n} B"
+
+
+def _dir_size_and_files(path: Path) -> tuple[int, int]:
+    total_bytes = 0
+    file_count = 0
+    try:
+        if path.is_file() or path.is_symlink():
+            return path.stat().st_size, 1
+        for root, _dirs, files in os.walk(path):
+            for fname in files:
+                fp = os.path.join(root, fname)
+                try:
+                    total_bytes += os.path.getsize(fp)
+                    file_count += 1
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total_bytes, file_count
+
+
+def scan_residual_files(
+    astro_dir: Path = ASTRO_DIR, videos_dir: Path = VIDEOS_DIR
+) -> tuple[list[Path], int, int]:
+    """Find leftover .incoming_/.work_/.tl_tmp_ residual folders while preserving .dark_library and final outputs."""
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    for base_dir, prefixes in (
+        (astro_dir, (".incoming_", ".work_", ".tl_tmp_")),
+        (videos_dir, (".incoming_",)),
+    ):
+        if not base_dir.exists() or not base_dir.is_dir():
+            continue
+        try:
+            for entry in sorted(base_dir.iterdir()):
+                if entry.name == ".dark_library":
+                    continue
+                if any(entry.name.startswith(pref) for pref in prefixes):
+                    resolved = entry.resolve()
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        candidates.append(entry)
+        except OSError:
+            pass
+
+    total_bytes = 0
+    file_count = 0
+    for p in candidates:
+        b, f = _dir_size_and_files(p)
+        total_bytes += b
+        file_count += f
+    return candidates, total_bytes, file_count
+
+
+def clean_residual_files(
+    astro_dir: Path = ASTRO_DIR, videos_dir: Path = VIDEOS_DIR
+) -> tuple[int, int, int]:
+    """Delete leftover residual raw/temp folders and return (deleted_folders, freed_bytes, deleted_files)."""
+    paths, total_bytes, file_count = scan_residual_files(astro_dir=astro_dir, videos_dir=videos_dir)
+    deleted = 0
+    freed = 0
+    for p in paths:
+        b, _ = _dir_size_and_files(p)
+        try:
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p, ignore_errors=False)
+            else:
+                p.unlink(missing_ok=True)
+            deleted += 1
+            freed += b
+        except OSError:
+            shutil.rmtree(p, ignore_errors=True)
+            if not p.exists():
+                deleted += 1
+                freed += b
+    return deleted, freed, file_count
+
 APK_PATH = (BIN_DIR / "PocketCam.apk") if (BIN_DIR / "PocketCam.apk").exists() else (DIST_DIR / "PocketCam.apk")
 BRIDGE_BIN = (BIN_DIR / "pocketcam_bridge") if (BIN_DIR / "pocketcam_bridge").exists() else (DIST_DIR / "pocketcam_bridge")
 
@@ -1300,6 +1389,9 @@ def run_gui():
     .badge-err  { background-color: #dc2626; color: #ffffff; border-radius: 999px; padding: 6px 12px; font-weight: bold; }
     .rec-btn    { background: #dc2626; color: #ffffff; font-weight: bold; border-radius: 8px; padding: 8px; }
     .astro-btn  { background: #0284c7; color: #ffffff; font-weight: bold; border-radius: 8px; padding: 8px; }
+    .card-residual { background-color: #292012; border: 1px solid #f59e0b; border-radius: 12px; padding: 12px; }
+    .btn-clean  { background: #d97706; color: #ffffff; font-weight: bold; border-radius: 8px; padding: 8px 12px; }
+    .btn-clean:hover { background: #b45309; }
     """
     provider = Gtk.CssProvider()
     provider.load_from_data(css)
@@ -1376,6 +1468,18 @@ def run_gui():
     btn_enable_v4l2 = Gtk.Button(label="Enable Virtual Webcam Driver (One-Time Setup)")
     status_card.pack_start(btn_enable_v4l2, False, False, 0)
     vbox.pack_start(status_card, False, False, 0)
+
+    # Residual Raw/Temp Storage Banner (auto-shows when previous session residuals exist)
+    residual_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    residual_card.get_style_context().add_class("card-residual")
+    lbl_residual = Gtk.Label(label="Checking previous session residual files...", xalign=0)
+    lbl_residual.set_line_wrap(True)
+    btn_clean_residual = Gtk.Button(label="🧹 Clean Residual")
+    btn_clean_residual.get_style_context().add_class("btn-clean")
+    residual_card.pack_start(lbl_residual, True, True, 0)
+    residual_card.pack_end(btn_clean_residual, False, False, 0)
+    vbox.pack_start(residual_card, False, False, 0)
+    cleaning_state = {"busy": False}
 
     # 4K Studio Capture Panel (auto-reveals when Phone or Laptop selects 4K Mode!)
     studio_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -1782,14 +1886,18 @@ def run_gui():
 
     def on_wizard_primary(_b):
         ws = ctrl.phone_state.get("astroWizardStep", "idle")
-        if ws == "cover_lens":
+        if ws == "cleanup_choice":
+            ctrl.send_command("ASTRO_WIZARD_CLEANUP auto")
+        elif ws == "cover_lens":
             ctrl.send_command("ASTRO_WIZARD_COVERED")
         elif ws == "uncover_lens":
             ctrl.send_command("ASTRO_WIZARD_UNCOVERED")
 
     def on_wizard_secondary(_b):
         ws = ctrl.phone_state.get("astroWizardStep", "idle")
-        if ws == "cover_lens":
+        if ws == "cleanup_choice":
+            ctrl.send_command("ASTRO_WIZARD_CLEANUP keep")
+        elif ws == "cover_lens":
             ctrl.send_command("ASTRO_WIZARD_SKIP_DARKS")
         elif ws == "uncover_lens":
             ctrl.send_command("ASTRO_WIZARD_EXTEND")
@@ -1822,6 +1930,74 @@ def run_gui():
     )
     btn_astro_darks.connect("clicked", lambda _b: (send_astro_cfg(), ctrl.send_command("ASTRO_DARKS 10")))
 
+    def is_capture_or_render_busy() -> bool:
+        if (
+            ctrl.phone_state.get("astroActive")
+            or ctrl.phone_state.get("studioRecording")
+            or ctrl.phone_state.get("studioDraining")
+        ):
+            return True
+        if ctrl.astro_status.get("phase") in ("capturing", "processing"):
+            return True
+        if ctrl.studio_status.get("phase") in ("recording", "processing"):
+            return True
+        return False
+
+    def refresh_residual_ui():
+        def _worker():
+            paths, total_bytes, file_count = scan_residual_files()
+
+            def _apply():
+                if cleaning_state["busy"]:
+                    return False
+                if paths or total_bytes > 0:
+                    size_str = format_bytes(total_bytes)
+                    folder_lbl = "folder" if len(paths) == 1 else "folders"
+                    lbl_residual.set_markup(
+                        f"<span foreground='#FCD34D'><b>🧹 Residual raw files from previous sessions:</b></span> "
+                        f"{size_str} ({len(paths)} {folder_lbl}, {file_count:,} files)"
+                    )
+                    btn_clean_residual.set_label(f"🧹 Clean Residual ({size_str})")
+                    btn_clean_residual.set_sensitive(True)
+                    residual_card.set_visible(True)
+                else:
+                    residual_card.set_visible(False)
+                return False
+
+            GLib.idle_add(_apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def on_clean_residual_clicked(_btn):
+        if cleaning_state["busy"]:
+            return
+        if is_capture_or_render_busy():
+            lbl_residual.set_markup(
+                "<span foreground='#FCA5A5'><b>Cannot clean residual files while a capture or render is active.</b></span>"
+            )
+            return
+        cleaning_state["busy"] = True
+        btn_clean_residual.set_sensitive(False)
+        btn_clean_residual.set_label("Cleaning...")
+
+        def _worker():
+            deleted_folders, freed_bytes, _deleted_files = clean_residual_files()
+
+            def _done():
+                cleaning_state["busy"] = False
+                if ctrl.astro_status.get("phase") not in ("capturing", "processing"):
+                    prog_astro.set_text(
+                        f"Cleaned {format_bytes(freed_bytes)} ({deleted_folders} residual folder(s) removed)"
+                    )
+                refresh_residual_ui()
+                return False
+
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    btn_clean_residual.connect("clicked", on_clean_residual_clicked)
+
     def on_astro_start_clicked(_b):
         wiz_s = ctrl.phone_state.get("astroWizardStep", "idle")
         if ctrl.phone_state.get("astroActive") or wiz_s != "idle":
@@ -1829,8 +2005,31 @@ def run_gui():
         elif ctrl.phone_state.get("astroAutoMode", True):
             ctrl.send_command("ASTRO_GUIDED_START")
         else:
-            send_astro_cfg()
-            ctrl.send_command("ASTRO_START")
+            dlg = Gtk.MessageDialog(
+                transient_for=win,
+                flags=0,
+                message_type=Gtk.MessageType.QUESTION,
+                buttons=Gtk.ButtonsType.NONE,
+                text="Raw Files Cleanup Preference",
+            )
+            dlg.format_secondary_text(
+                "Choose what should happen after final rendering finishes (before capturing darks/sky):\n\n"
+                "• Auto-Clean After Render: Automatically deletes raw sub-frames once outputs & Social exports complete.\n"
+                "• Keep Raw (Manual Later): Keeps raw frames so you can re-process or clean in one tap anytime."
+            )
+            dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            dlg.add_button("💾 Keep Raw (Manual Later)", 2)
+            dlg.add_button("🧹 Auto-Clean After Render", 1)
+            resp = dlg.run()
+            dlg.destroy()
+            if resp in (1, 2):
+                updating_ui["flag"] = True
+                try:
+                    chk_astro_autoclean.set_active(resp == 1)
+                finally:
+                    updating_ui["flag"] = False
+                send_astro_cfg()
+                ctrl.send_command("ASTRO_START")
 
     btn_astro_start.connect("clicked", on_astro_start_clicked)
     btn_astro_folder.connect(
@@ -2017,17 +2216,29 @@ def run_gui():
                     f"Focus ∞ • {stop_desc} • 0 MB Phone Storage"
                 )
 
-                if wiz_step == "cover_lens":
+                if wiz_step == "cleanup_choice":
                     wizard_card.set_visible(True)
-                    lbl_wizard_title.set_markup("<span foreground='#38BDF8'><b>Step 1 of 3: Cover the Rear Camera Lens</b></span>")
+                    lbl_wizard_title.set_markup("<span foreground='#F59E0B'><b>Step 1 of 4: Auto-Clean Raw Files After Render?</b></span>")
                     lbl_wizard_body.set_text(
+                        "Choose before taking dark frames:\n"
+                        "• Auto-Clean: Deletes raw sub-frames automatically once Photo, 4K Video, Star-Trails & Social exports finish.\n"
+                        "• Keep Raw: Keeps raw frames on disk so you can re-process or clean manually in one tap later."
+                    )
+                    btn_wizard_primary.set_label("🧹 Auto-Clean After Render")
+                    btn_wizard_secondary.set_label("💾 Keep Raw (Manual Later)")
+                elif wiz_step == "cover_lens":
+                    wizard_card.set_visible(True)
+                    lbl_wizard_title.set_markup("<span foreground='#38BDF8'><b>Step 2 of 4: Cover the Rear Camera Lens</b></span>")
+                    storage_mode = "Keep Raw (Manual Cleanup)" if bool(st.get("astroKeepRaw", False)) else "Auto-Clean After Render"
+                    lbl_wizard_body.set_text(
+                        f"Storage: {storage_mode}\n"
                         "Place a cover, black cloth, or lay the phone flat face-down so ZERO light reaches the sensor, then click below."
                     )
                     btn_wizard_primary.set_label("✓ Lens Covered — Capture Darks")
                     btn_wizard_secondary.set_label("Skip Darks")
                 elif wiz_step == "uncover_lens":
                     wizard_card.set_visible(True)
-                    lbl_wizard_title.set_markup("<span foreground='#34D399'><b>Step 3 of 3: Uncover Lens &amp; Aim at the Sky!</b></span>")
+                    lbl_wizard_title.set_markup("<span foreground='#34D399'><b>Step 4 of 4: Uncover Lens &amp; Aim at the Sky!</b></span>")
                     lbl_wizard_body.set_text(
                         f"Dark frames complete! Uncover the camera lens, aim toward the night sky, and lock your tripod.\nAuto-starting Sky Capture in {wiz_cd} s..."
                     )
@@ -2076,6 +2287,8 @@ def run_gui():
             lbl_studio_prog.set_text(st.get("message", ""))
             last_v = st.get("last_video", "")
             btn_play_last.set_sensitive(bool(last_v and os.path.exists(last_v)))
+            if st.get("phase") in ("done", "error"):
+                refresh_residual_ui()
             return False
         GLib.idle_add(_apply)
 
@@ -2087,6 +2300,8 @@ def run_gui():
             btn_astro_photo.set_sensitive(bool(st.get("last_photo") and os.path.exists(st["last_photo"])))
             btn_astro_video.set_sensitive(bool(st.get("last_video") and os.path.exists(st["last_video"])))
             btn_astro_trails.set_sensitive(bool(st.get("last_trails") and os.path.exists(st["last_trails"])))
+            if st.get("phase") in ("done", "error"):
+                refresh_residual_ui()
             return False
         GLib.idle_add(_apply)
 
@@ -2109,9 +2324,11 @@ def run_gui():
     a_grid.set_visible(False)
     a_opts.set_visible(False)
     wizard_card.set_visible(False)
+    residual_card.set_visible(False)
     btn_astro_darks.set_visible(False)
     device_row.set_visible(False)
     update_v4l2_btn()
+    refresh_residual_ui()
     ctrl.start()
     Gtk.main()
 

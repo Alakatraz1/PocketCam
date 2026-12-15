@@ -549,7 +549,27 @@ public class CameraStreamerService extends Service {
             cameraHandler.removeCallbacks(wizardCountdownTick);
             wizardDarkCountOverride = darkCountOverride;
             astroWizardCountdown = 0;
+            astroWizardStep = "cleanup_choice";
+            broadcastState();
+        });
+    }
+
+    public void wizardSetCleanupChoice(boolean autoClean) {
+        cameraHandler.post(() -> {
+            if (!"cleanup_choice".equals(astroWizardStep)) return;
+            if (astroManager != null) {
+                astroManager.getConfig().keepRaw = !autoClean;
+            }
             astroWizardStep = "cover_lens";
+            broadcastState();
+        });
+    }
+
+    public void setAstroKeepRaw(boolean keepRaw) {
+        cameraHandler.post(() -> {
+            if (astroManager != null) {
+                astroManager.getConfig().keepRaw = keepRaw;
+            }
             broadcastState();
         });
     }
@@ -1714,6 +1734,11 @@ public class CameraStreamerService extends Service {
                 } catch (NumberFormatException ignored) {
                 }
                 startGuidedAstroWizard(cnt);
+                break;
+            }
+            case "ASTRO_WIZARD_CLEANUP": {
+                boolean autoClean = !("keep".equalsIgnoreCase(arg) || "false".equalsIgnoreCase(arg) || "0".equals(arg));
+                wizardSetCleanupChoice(autoClean);
                 break;
             }
             case "ASTRO_WIZARD_COVERED":

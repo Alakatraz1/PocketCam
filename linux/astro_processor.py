@@ -2282,13 +2282,14 @@ def process_session(
         except Exception as e:
             print(f"[social] Warning: social mastering failed ({e})", flush=True)
 
-    if not keep_raw and mode != "darks":
+    if not keep_raw:
+        valid_keys = ("masterDark",) if mode == "darks" else ("jpg", "png16", "timelapseMp4")
         has_valid_out = any(
             Path(p).exists() and Path(p).stat().st_size > 1024
             for k, p in summary.get("outputs", {}).items()
-            if isinstance(p, str) and (k in ("jpg", "png16", "timelapseMp4"))
+            if isinstance(p, str) and (k in valid_keys)
         )
-        if has_valid_out:
+        if has_valid_out and session_dir.exists() and session_dir.name.startswith(".incoming_"):
             shutil.rmtree(session_dir, ignore_errors=True)
 
     return summary

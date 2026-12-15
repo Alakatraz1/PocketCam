@@ -71,6 +71,7 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
     private int lastDurMin = 240;
     private boolean lastAutoDawn = true;
     private boolean lastAstroAutoMode = true;
+    private boolean lastAstroActive = false;
     private String lastWizardStep = "idle";
 
     private FrameLayout wizardOverlay;
@@ -463,7 +464,28 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
         btnAstroStart.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         btnAstroStart.setBackground(makePill("#0284C7", 24));
         btnAstroStart.setOnClickListener(v -> {
-            if (service != null) service.toggleAstroCapture();
+            if (service == null) return;
+            if (lastAstroActive || !"idle".equals(lastWizardStep) || lastAstroAutoMode) {
+                service.toggleAstroCapture();
+            } else {
+                new AlertDialog.Builder(this)
+                        .setTitle("Raw Files Cleanup")
+                        .setMessage("Auto-clean raw frames after final rendering, or keep them for manual one-tap cleanup later?")
+                        .setPositiveButton("🧹 Auto-Clean After Render", (d, w) -> {
+                            if (service != null) {
+                                service.setAstroKeepRaw(false);
+                                service.startAstroCapture(false, 0);
+                            }
+                        })
+                        .setNeutralButton("💾 Keep Raw (Manual)", (d, w) -> {
+                            if (service != null) {
+                                service.setAstroKeepRaw(true);
+                                service.startAstroCapture(false, 0);
+                            }
+                        })
+                        .setNegativeButton("Cancel", null)
+                        .show();
+            }
         });
         astroCard.addView(btnAstroStart, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(48)
@@ -628,7 +650,9 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
         wizardPrimaryBtn.setBackground(makePill("#0284C7", 24));
         wizardPrimaryBtn.setOnClickListener(v -> {
             if (service == null) return;
-            if ("cover_lens".equals(lastWizardStep)) {
+            if ("cleanup_choice".equals(lastWizardStep)) {
+                service.wizardSetCleanupChoice(true);
+            } else if ("cover_lens".equals(lastWizardStep)) {
                 service.wizardConfirmCovered();
             } else if ("uncover_lens".equals(lastWizardStep)) {
                 service.wizardConfirmUncovered();
@@ -645,7 +669,9 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
         wizardSecondaryBtn = makeActionButton("Skip Darks", "#334155");
         wizardSecondaryBtn.setOnClickListener(v -> {
             if (service == null) return;
-            if ("cover_lens".equals(lastWizardStep)) {
+            if ("cleanup_choice".equals(lastWizardStep)) {
+                service.wizardSetCleanupChoice(false);
+            } else if ("cover_lens".equals(lastWizardStep)) {
                 service.wizardSkipDarks();
             } else if ("uncover_lens".equals(lastWizardStep)) {
                 service.wizardExtendCountdown();
@@ -817,6 +843,7 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
                 lastDurMin = st.astroDurationMin;
                 lastAutoDawn = st.astroAutoStopDawn;
                 lastAstroAutoMode = st.astroAutoMode;
+                lastAstroActive = st.astroActive;
                 lastWizardStep = st.astroWizardStep != null ? st.astroWizardStep : "idle";
 
                 btnAstroAutoMode.setText(st.astroAutoMode ? "✨ Auto" : "⚙ Manual");
@@ -899,13 +926,23 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
                 }
                 btnFocusAssist.setBackground(makePill(st.focusAssist ? "#0284C7" : "#1E293B", 12));
 
-                if ("cover_lens".equals(lastWizardStep)) {
+                if ("cleanup_choice".equals(lastWizardStep)) {
                     wizardOverlay.setVisibility(View.VISIBLE);
-                    wizardStepBadge.setText("STEP 1 OF 3 • DARK CALIBRATION");
+                    wizardStepBadge.setText("STEP 1 OF 4 • STORAGE CLEANUP");
+                    wizardStepBadge.setTextColor(Color.parseColor("#F59E0B"));
+                    wizardTitleText.setText("Auto-Clean Raw Files After Render?");
+                    wizardBodyText.setText("Choose before taking dark frames:\n\n• Auto-Clean: Deletes raw sub-frames automatically once Photo, 4K Video, Star-Trails & Social exports finish.\n• Keep Raw: Keeps raw frames on laptop for re-processing; clean anytime in one tap from the laptop app.");
+                    wizardPrimaryBtn.setText("🧹  Auto-Clean After Render");
+                    wizardPrimaryBtn.setBackground(makePill("#059669", 24));
+                    wizardSecondaryBtn.setText("💾 Keep Raw");
+                } else if ("cover_lens".equals(lastWizardStep)) {
+                    wizardOverlay.setVisibility(View.VISIBLE);
+                    wizardStepBadge.setText("STEP 2 OF 4 • DARK CALIBRATION");
                     wizardStepBadge.setTextColor(Color.parseColor("#38BDF8"));
                     wizardTitleText.setText("Cover the Rear Camera Lens");
                     wizardBodyText.setText(String.format(Locale.US,
-                            "Place a cap, black cloth, or lay phone face-down on a dark surface so ZERO light enters the lens.\n\nAuto Config Ready: %.1fs • ISO %d • Infinity ∞ • %s",
+                            "Place a cap, black cloth, or lay phone face-down on a dark surface so ZERO light enters the lens.\n\nStorage: %s\nAuto Config Ready: %.1fs • ISO %d • Infinity ∞ • %s",
+                            st.astroKeepRaw ? "Keep Raw (Manual Cleanup)" : "Auto-Clean After Render",
                             st.astroExpMs / 1000.0, st.astroIso,
                             "dawn".equals(lastClockMode) ? "Till Dawn" : clockLabel));
                     wizardPrimaryBtn.setText("✓  Lens Covered — Capture Darks");
@@ -913,7 +950,7 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
                     wizardSecondaryBtn.setText("Skip Darks");
                 } else if ("uncover_lens".equals(lastWizardStep)) {
                     wizardOverlay.setVisibility(View.VISIBLE);
-                    wizardStepBadge.setText("STEP 3 OF 3 • READY FOR NIGHT SKY");
+                    wizardStepBadge.setText("STEP 4 OF 4 • READY FOR NIGHT SKY");
                     wizardStepBadge.setTextColor(Color.parseColor("#34D399"));
                     wizardTitleText.setText("Uncover Lens & Aim at the Sky!");
                     wizardBodyText.setText(String.format(Locale.US,
