@@ -31,6 +31,8 @@ observatory-grade pipeline:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import ctypes
 import itertools
 import json
 import math
@@ -38,6 +40,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import zlib
 from collections import Counter
@@ -68,6 +71,263 @@ CFA_PHASE_OFFSETS = {
     "GBRG": ((1, 0), (0, 0), (1, 1), (0, 1)),
     "BGGR": ((1, 1), (0, 1), (1, 0), (0, 0)),
 }
+
+CFA_TO_CODE = {"RGGB": 0, "GRBG": 1, "GBRG": 2, "BGGR": 3}
+
+
+class CudaAstroEngine:
+    """Thread-safe wrapper around custom CUDA astro kernels (libpocketcam_cuda.so)."""
+
+    def __init__(self, so_path: Path):
+        self.lib = ctypes.CDLL(str(so_path))
+        self.lock = threading.Lock()
+        self._dark_key: Optional[tuple[int, int, int]] = None
+
+        self.lib.pc_cuda_init.argtypes = [
+            ctypes.c_char_p, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t),
+        ]
+        self.lib.pc_cuda_init.restype = ctypes.c_int
+
+        self.lib.pc_cuda_mem_info.argtypes = [
+            ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t),
+        ]
+        self.lib.pc_cuda_mem_info.restype = ctypes.c_int
+
+        self.lib.pc_cuda_set_master_dark.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        self.lib.pc_cuda_set_master_dark.restype = ctypes.c_int
+
+        self.lib.pc_cuda_calibrate_bayer.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_float, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_float, ctypes.c_void_p,
+        ]
+        self.lib.pc_cuda_calibrate_bayer.restype = ctypes.c_int
+
+        self.lib.pc_cuda_winsorized_stack_strip.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        self.lib.pc_cuda_winsorized_stack_strip.restype = ctypes.c_int
+
+        self.lib.pc_cuda_reset_trails.argtypes = []
+        self.lib.pc_cuda_reset_trails.restype = ctypes.c_int
+
+        self.lib.pc_cuda_postprocess_timelapse.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_float, ctypes.c_float, ctypes.c_float,
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_float, ctypes.c_float, ctypes.c_float,
+            ctypes.c_float, ctypes.c_float,
+            ctypes.c_float, ctypes.c_float,
+            ctypes.c_float, ctypes.c_float, ctypes.c_float,
+            ctypes.c_int, ctypes.c_void_p,
+        ]
+        self.lib.pc_cuda_postprocess_timelapse.restype = ctypes.c_int
+
+        self.lib.pc_cuda_get_trails.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        self.lib.pc_cuda_get_trails.restype = ctypes.c_int
+
+        name_buf = ctypes.create_string_buffer(256)
+        fv, tv = ctypes.c_size_t(), ctypes.c_size_t()
+        if self.lib.pc_cuda_init(name_buf, 256, ctypes.byref(fv), ctypes.byref(tv)) != 1:
+            raise RuntimeError("CUDA device initialization failed")
+        self.device_name = name_buf.value.decode("utf-8", errors="ignore") or "NVIDIA CUDA GPU"
+        self.free_vram = int(fv.value)
+        self.total_vram = int(tv.value)
+
+    def mem_info(self) -> tuple[int, int]:
+        fv, tv = ctypes.c_size_t(), ctypes.c_size_t()
+        with self.lock:
+            if self.lib.pc_cuda_mem_info(ctypes.byref(fv), ctypes.byref(tv)) == 1:
+                return int(fv.value), int(tv.value)
+        return self.free_vram, self.total_vram
+
+    def _sync_dark_locked(self, master_dark: Optional[np.ndarray], h: int, w: int) -> None:
+        if master_dark is None or master_dark.shape != (h, w):
+            if self._dark_key is not None:
+                self.lib.pc_cuda_set_master_dark(None, 0, 0)
+                self._dark_key = None
+            return
+        key = (id(master_dark), h, w)
+        if self._dark_key != key:
+            md_c = np.ascontiguousarray(master_dark, dtype=np.float32)
+            self.lib.pc_cuda_set_master_dark(md_c.ctypes.data, h, w)
+            self._dark_key = key
+
+    def calibrate_bayer(
+        self,
+        raw_u16: np.ndarray,
+        cfa: str,
+        bl4: list[float],
+        white_level: float,
+        lsm_dict: Optional[dict[str, Any]],
+        master_dark: Optional[np.ndarray],
+        sigma_thresh: float = 6.0,
+    ) -> Optional[np.ndarray]:
+        raw_c = np.ascontiguousarray(raw_u16, dtype=np.uint16)
+        h, w = raw_c.shape
+        cfa_code = CFA_TO_CODE.get(cfa.upper(), 2)
+        bl_arr = np.asarray([float(bl4[i]) for i in range(4)], dtype=np.float32)
+
+        lsm_ptr = None
+        lsm_w, lsm_h = 0, 0
+        lsm_arr = None
+        if isinstance(lsm_dict, dict):
+            try:
+                lsm_w = int(lsm_dict["gridW"])
+                lsm_h = int(lsm_dict["gridH"])
+                lsm_arr = np.ascontiguousarray(lsm_dict["gains"], dtype=np.float32)
+                if lsm_arr.size >= lsm_w * lsm_h * 4:
+                    lsm_ptr = lsm_arr.ctypes.data
+            except Exception:
+                lsm_w, lsm_h, lsm_ptr = 0, 0, None
+
+        out_rgb = np.empty((h, w, 3), dtype=np.float32)
+        with self.lock:
+            self._sync_dark_locked(master_dark, h, w)
+            ok = self.lib.pc_cuda_calibrate_bayer(
+                raw_c.ctypes.data, h, w, cfa_code,
+                bl_arr.ctypes.data, ctypes.c_float(float(white_level)),
+                lsm_ptr, lsm_w, lsm_h, ctypes.c_float(float(sigma_thresh)),
+                out_rgb.ctypes.data,
+            )
+        return out_rgb if ok == 1 else None
+
+    def winsorized_stack_strip(
+        self,
+        strip_fp16: np.ndarray,
+        mask_u8: np.ndarray,
+        weights: np.ndarray,
+        scales: np.ndarray,
+        offsets: np.ndarray,
+        kappa: float,
+    ) -> Optional[tuple[np.ndarray, np.ndarray]]:
+        n, sh, w, _ = strip_fp16.shape
+        s_u16 = np.ascontiguousarray(strip_fp16, dtype=np.float16).view(np.uint16)
+        m_c = np.ascontiguousarray(mask_u8, dtype=np.uint8)
+        w_c = np.ascontiguousarray(weights, dtype=np.float32)
+        sc_c = np.ascontiguousarray(scales, dtype=np.float32)
+        of_c = np.ascontiguousarray(offsets, dtype=np.float32)
+
+        out_rgb = np.empty((sh, w, 3), dtype=np.float32)
+        out_cov = np.empty((sh, w), dtype=np.int32)
+        with self.lock:
+            ok = self.lib.pc_cuda_winsorized_stack_strip(
+                s_u16.ctypes.data, m_c.ctypes.data, n, sh, w,
+                w_c.ctypes.data, sc_c.ctypes.data, of_c.ctypes.data,
+                ctypes.c_float(float(kappa)),
+                out_rgb.ctypes.data, out_cov.ctypes.data,
+            )
+        return (out_rgb, out_cov) if ok == 1 else None
+
+    def reset_trails(self) -> None:
+        with self.lock:
+            self.lib.pc_cuda_reset_trails()
+
+    def postprocess_timelapse(
+        self,
+        tl_lin: np.ndarray,
+        bg_coarse: np.ndarray,
+        dst_h: int,
+        dst_w: int,
+        ng3: tuple[float, float, float],
+        ccm9: Optional[np.ndarray],
+        sky3: tuple[float, float, float],
+        wb_r: float,
+        wb_b: float,
+        y_med: float,
+        y_sig: float,
+        black_pt: float,
+        beta: float,
+        white_pt: float,
+        update_trails: bool,
+    ) -> Optional[np.ndarray]:
+        tl_c = np.ascontiguousarray(tl_lin, dtype=np.float32)
+        bg_c = np.ascontiguousarray(bg_coarse, dtype=np.float32)
+        h, w, _ = tl_c.shape
+        bg_h, bg_w, _ = bg_c.shape
+        use_ccm = 1 if ccm9 is not None else 0
+        ccm_c = np.ascontiguousarray(ccm9, dtype=np.float32) if ccm9 is not None else None
+        out_4k = np.empty((dst_h, dst_w, 3), dtype=np.uint8)
+        with self.lock:
+            ok = self.lib.pc_cuda_postprocess_timelapse(
+                tl_c.ctypes.data, bg_c.ctypes.data, bg_h, bg_w,
+                h, w, dst_h, dst_w,
+                ctypes.c_float(ng3[0]), ctypes.c_float(ng3[1]), ctypes.c_float(ng3[2]),
+                ccm_c.ctypes.data if ccm_c is not None else None, use_ccm,
+                ctypes.c_float(sky3[0]), ctypes.c_float(sky3[1]), ctypes.c_float(sky3[2]),
+                ctypes.c_float(wb_r), ctypes.c_float(wb_b),
+                ctypes.c_float(y_med), ctypes.c_float(y_sig),
+                ctypes.c_float(black_pt), ctypes.c_float(beta), ctypes.c_float(white_pt),
+                1 if update_trails else 0,
+                out_4k.ctypes.data,
+            )
+        return out_4k if ok == 1 else None
+
+    def get_trails(self, h: int, w: int) -> Optional[np.ndarray]:
+        out = np.empty((h, w, 3), dtype=np.uint8)
+        with self.lock:
+            ok = self.lib.pc_cuda_get_trails(out.ctypes.data, h, w)
+        return out if ok == 1 else None
+
+
+_CUDA_ENGINE_LOCK = threading.Lock()
+_CUDA_ENGINE: Optional[CudaAstroEngine] = None
+_CUDA_PROBED = False
+
+
+def get_cuda_engine() -> Optional[CudaAstroEngine]:
+    global _CUDA_ENGINE, _CUDA_PROBED
+    if _CUDA_PROBED:
+        return _CUDA_ENGINE
+    with _CUDA_ENGINE_LOCK:
+        if _CUDA_PROBED:
+            return _CUDA_ENGINE
+        _CUDA_PROBED = True
+        root = Path(__file__).resolve().parent.parent
+        for cand in (root / "bin" / "libpocketcam_cuda.so", root / "dist" / "libpocketcam_cuda.so"):
+            if cand.exists():
+                try:
+                    _CUDA_ENGINE = CudaAstroEngine(cand)
+                    print(
+                        f"[cuda] Active: {_CUDA_ENGINE.device_name} "
+                        f"({_CUDA_ENGINE.free_vram / (1024 ** 2):.0f} MiB free VRAM)",
+                        flush=True,
+                    )
+                    break
+                except Exception as e:
+                    print(f"[cuda] Disabled ({e}); using CPU/OpenCV fallback.", flush=True)
+                    _CUDA_ENGINE = None
+        return _CUDA_ENGINE
+
+
+def get_system_free_ram_bytes() -> int:
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                kb = int(line.split()[1])
+                return kb * 1024
+    except Exception:
+        pass
+    return 2 * (1024 ** 3)
+
+
+def compute_dynamic_strip_rows(n_frames: int, w: int, h: int, cuda_engine: Optional[CudaAstroEngine]) -> int:
+    free_ram = get_system_free_ram_bytes()
+    ram_budget = int(0.20 * free_ram)
+    if cuda_engine is not None:
+        free_vram, _ = cuda_engine.mem_info()
+        vram_budget = int(0.40 * free_vram)
+        budget = min(ram_budget, vram_budget)
+        bytes_per_row = max(1, n_frames * w * 7) # fp16 RGB (6B) + u8 mask (1B)
+    else:
+        budget = ram_budget
+        bytes_per_row = max(1, n_frames * w * 40) # float32 staging + nanmedian temporaries
+    rows = budget // bytes_per_row
+    return int(max(16, min(64, rows, h)))
 
 
 def emit_progress(pct: int, msg: str) -> None:
@@ -313,18 +573,34 @@ def build_or_load_master_dark(dark_paths: list[Path], session_meta: dict[str, An
 
 
 def calibrate_frame(frame_path: Path, session_meta: dict[str, Any],
-                    master_dark: Optional[np.ndarray]) -> tuple[np.ndarray, dict[str, Any]]:
+                    master_dark: Optional[np.ndarray],
+                    cuda_engine: Optional[CudaAstroEngine] = None) -> tuple[np.ndarray, dict[str, Any]]:
     """Produce calibrated 32-bit linear float RGB image [approx 0..1+] from raw or fallback file."""
     meta = load_frame_meta(frame_path, session_meta)
     tier = int(meta.get("tier", 1 if frame_path.suffix.lower() in (".rawz", ".dng", ".tif", ".tiff") else 2))
 
     if tier == 1:
+        eng = cuda_engine if cuda_engine is not None else get_cuda_engine()
+        cfa = str(meta.get("cfa", "GBRG")).upper()
+        if eng is not None and frame_path.suffix.lower() == ".rawz":
+            w = int(meta["width"])
+            h = int(meta["height"])
+            raw_bytes = zlib.decompress(frame_path.read_bytes())
+            raw_u16 = np.frombuffer(raw_bytes, dtype=np.uint16).reshape((h, w))
+            wl = float(meta.get("whiteLevel", 1023))
+            bl = meta.get("dynamicBlackLevel") or meta.get("blackLevelPattern") or [64.0, 64.0, 64.0, 64.0]
+            if len(bl) < 4:
+                bl = [float(bl[0])] * 4
+            lsm = meta.get("lensShadingMap") if isinstance(meta.get("lensShadingMap"), dict) else None
+            rgb_gpu = eng.calibrate_bayer(raw_u16, cfa, bl, wl, lsm, master_dark, sigma_thresh=6.0)
+            if rgb_gpu is not None:
+                return rgb_gpu, meta
+
         raw2d = load_raw_2d(frame_path, meta)
         lin_bayer = subtract_bayer_black_level(raw2d, meta)
         if master_dark is not None and master_dark.shape == lin_bayer.shape:
             lin_bayer = lin_bayer - master_dark
         lin_bayer = remove_bayer_hot_pixels(lin_bayer)
-        cfa = str(meta.get("cfa", "GBRG")).upper()
         if isinstance(meta.get("lensShadingMap"), dict):
             lin_bayer = apply_lens_shading_bayer(lin_bayer, cfa, meta["lensShadingMap"])
         rgb_lin = demosaic_bayer_linear(lin_bayer, cfa)
@@ -344,7 +620,72 @@ def calibrate_frame(frame_path: Path, session_meta: dict[str, Any],
 # Stage 2: Star Detection & Lucky-Imaging Quality Grading
 # ---------------------------------------------------------------------------
 
-def detect_stars_and_metrics(rgb_lin: np.ndarray, max_stars: int = 120) -> dict[str, Any]:
+def compute_static_foreground_mask(
+    light_paths: list[Path],
+    session_meta: dict[str, Any],
+    master_dark: Optional[np.ndarray],
+    cuda_engine: Optional[CudaAstroEngine] = None,
+) -> Optional[np.ndarray]:
+    """
+    Detect stationary bright/edged foreground obstructions (roofs, balconies, trees,
+    streetlights) via temporal median across sampled frames so they never hijack star
+    alignment, background modeling, or histogram stretch.
+    Returns boolean mask (True = open sky, False = foreground) or None if whole frame is clear.
+    """
+    n = len(light_paths)
+    if n < 4:
+        return None
+
+    eng = cuda_engine if cuda_engine is not None else get_cuda_engine()
+    sample_idxs = sorted(set(np.linspace(0, n - 1, min(12, n), dtype=int).tolist()))
+    lums = []
+    full_h, full_w = 0, 0
+    for idx in sample_idxs:
+        rgb_lin, _ = calibrate_frame(light_paths[idx], session_meta, master_dark, cuda_engine=eng)
+        full_h, full_w, _ = rgb_lin.shape
+        Y = 0.2126 * rgb_lin[::4, ::4, 0] + 0.7152 * rgb_lin[::4, ::4, 1] + 0.0722 * rgb_lin[::4, ::4, 2]
+        lums.append(Y.astype(np.float32))
+
+    if len(lums) < 3 or full_h <= 0:
+        return None
+
+    med_4x = np.median(np.stack(lums, axis=0), axis=0)
+    h4, w4 = med_4x.shape
+    mid = med_4x[h4 // 4 : (3 * h4) // 4, :]
+    s_med = float(np.median(mid))
+    s_mad = max(1e-5, float(1.4826 * np.median(np.abs(mid - s_med))))
+
+    gx = cv2.Sobel(med_4x, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(med_4x, cv2.CV_32F, 0, 1, ksize=3)
+    grad = np.hypot(gx, gy)
+
+    fg4 = (med_4x > s_med + max(4.5 * s_mad, 0.045)) | (grad > max(8.0 * s_mad, 0.03))
+    fg4 = cv2.dilate(fg4.astype(np.uint8), np.ones((17, 17), dtype=np.uint8)) > 0
+
+    # Sweep top/bottom horizontal obstructions cleanly (roof beams, balcony ledges)
+    row_frac = np.mean(fg4, axis=1)
+    top_band = np.nonzero(row_frac[: h4 // 3] > 0.35)[0]
+    if len(top_band) > 0:
+        fg4[: min(h4, int(top_band.max()) + 10), :] = True
+    bot_offset = (2 * h4) // 3
+    bot_band = np.nonzero(row_frac[bot_offset:] > 0.35)[0]
+    if len(bot_band) > 0:
+        fg4[max(0, bot_offset + int(bot_band.min()) - 10) :, :] = True
+
+    if float(np.mean(fg4)) < 0.015:
+        return None
+
+    sky4 = (~fg4).astype(np.uint8)
+    sky_mask = cv2.resize(sky4, (full_w, full_h), interpolation=cv2.INTER_NEAREST) > 0
+    sky_frac = float(np.mean(sky_mask))
+    if sky_frac < 0.25:
+        return None
+    print(f"[sky_mask] Auto-masked static foreground: {100.0 * (1.0 - sky_frac):.1f}% excluded", flush=True)
+    return sky_mask
+
+
+def detect_stars_and_metrics(rgb_lin: np.ndarray, max_stars: int = 120,
+                             sky_mask: Optional[np.ndarray] = None) -> dict[str, Any]:
     """
     Detect pinpoint stars via Difference-of-Gaussians on linear luminance,
     extract sub-pixel intensity-weighted centroids, FWHM, and eccentricity.
@@ -353,21 +694,31 @@ def detect_stars_and_metrics(rgb_lin: np.ndarray, max_stars: int = 120) -> dict[
     h, w = Y.shape
 
     sub = Y[::2, ::2]
-    bg_med = float(np.median(sub))
-    bg_sigma = max(1e-6, float(1.4826 * np.median(np.abs(sub - bg_med))))
+    if sky_mask is not None and sky_mask.shape == Y.shape:
+        sub_m = sky_mask[::2, ::2]
+        sub_vals = sub[sub_m] if np.any(sub_m) else sub.ravel()
+    else:
+        sub_m = None
+        sub_vals = sub.ravel()
+    bg_med = float(np.median(sub_vals))
+    bg_sigma = max(1e-6, float(1.4826 * np.median(np.abs(sub_vals - bg_med))))
 
-    g1 = cv2.GaussianBlur(Y, (0, 0), 1.2)
-    g2 = cv2.GaussianBlur(Y, (0, 0), 3.2)
+    g1 = cv2.GaussianBlur(Y, (0, 0), 1.3)
+    g2 = cv2.GaussianBlur(Y, (0, 0), 4.0)
     dog = g1 - g2
 
     dog_sub = dog[::2, ::2]
-    dog_med = float(np.median(dog_sub))
-    dog_mad = max(1e-6, float(1.4826 * np.median(np.abs(dog_sub - dog_med))))
-    thresh = max(5.5 * dog_mad, 4.0 * bg_sigma, 1e-4)
+    dog_vals = dog_sub[sub_m] if (sub_m is not None and np.any(sub_m)) else dog_sub.ravel()
+    dog_med = float(np.median(dog_vals))
+    dog_mad = max(1e-6, float(1.4826 * np.median(np.abs(dog_vals - dog_med))))
+    thresh = max(4.2 * dog_mad, 3.0 * bg_sigma, 1e-4)
 
-    # Suppress saturated cores & edges
+    # Suppress saturated cores, static foreground & edges
     local_max = cv2.dilate(dog, np.ones((9, 9), dtype=np.float32))
-    mask = (dog == local_max) & (dog > (dog_med + thresh)) & (Y < 0.96 * max(1.0, float(np.max(Y))))
+    max_y = float(np.max(Y[sky_mask])) if (sky_mask is not None and np.any(sky_mask)) else float(np.max(Y))
+    mask = (dog == local_max) & (dog > (dog_med + thresh)) & (Y < 0.96 * max(1.0, max_y))
+    if sky_mask is not None and sky_mask.shape == Y.shape:
+        mask &= sky_mask
     mask[:16, :] = False
     mask[-16:, :] = False
     mask[:, :16] = False
@@ -393,7 +744,7 @@ def detect_stars_and_metrics(rgb_lin: np.ndarray, max_stars: int = 120) -> dict[
     stars = []
     fwhms = []
     eccs = []
-    rad = 5
+    rad = 6
     grid = np.arange(-rad, rad + 1, dtype=np.float32)
     gx, gy = np.meshgrid(grid, grid)
 
@@ -410,7 +761,7 @@ def detect_stars_and_metrics(rgb_lin: np.ndarray, max_stars: int = 120) -> dict[
         # Weight within inner core slightly for clean centroid & second moments
         dx = float(np.sum(gx * sig_patch) / flux)
         dy = float(np.sum(gy * sig_patch) / flux)
-        if abs(dx) > 2.5 or abs(dy) > 2.5:
+        if abs(dx) > 3.2 or abs(dy) > 3.2:
             continue
 
         mxx = float(np.sum(((gx - dx) ** 2) * sig_patch) / flux)
@@ -421,7 +772,7 @@ def detect_stars_and_metrics(rgb_lin: np.ndarray, max_stars: int = 120) -> dict[
         if tr <= 0.05:
             continue
         fwhm = 2.35482 * math.sqrt(0.5 * tr)
-        if fwhm < 1.0 or fwhm > 14.0:
+        if fwhm < 1.0 or fwhm > 18.0:
             continue
 
         det_term = math.sqrt(max(0.0, (mxx - myy) ** 2 + 4.0 * (mxy ** 2)))
@@ -439,7 +790,7 @@ def detect_stars_and_metrics(rgb_lin: np.ndarray, max_stars: int = 120) -> dict[
     med_fwhm = float(np.median(fwhms)) if fwhms else 99.0
     med_ecc = float(np.median(eccs)) if eccs else 1.0
     cnt = len(stars)
-    weight = float(cnt) / ((max(bg_sigma, 1e-5) ** 2) * (max(med_fwhm, 1.0) ** 2)) if cnt >= 4 else 0.0
+    weight = float(cnt) / ((max(bg_sigma, 1e-5) ** 2) * (max(med_fwhm, 1.0) ** 2)) if cnt >= 1 else 0.0
 
     return {
         "stars": star_arr,
@@ -463,11 +814,17 @@ def grade_and_filter_frames(metrics_list: list[dict[str, Any]], mode: str = "pho
 
     counts = np.array([m["star_count"] for m in metrics_list], dtype=np.float32)
     fwhms = np.array([m["median_fwhm"] for m in metrics_list], dtype=np.float32)
+    eccs = np.array([m["median_ecc"] for m in metrics_list], dtype=np.float32)
     bgs = np.array([m["bg_med"] for m in metrics_list], dtype=np.float32)
 
-    valid_fwhms = fwhms[counts >= 6]
+    has_stars = counts >= 1
+    valid_fwhms = fwhms[has_stars]
+    valid_eccs = eccs[has_stars]
     p85_stars = float(np.percentile(counts, 85)) if n >= 3 else float(np.max(counts))
+    min_stars = max(1, int(round(0.40 * p85_stars))) if p85_stars < 10.0 else max(4, int(round(0.40 * p85_stars)))
     p25_fwhm = float(np.percentile(valid_fwhms, 25)) if len(valid_fwhms) > 0 else float(np.median(fwhms))
+    p25_ecc = float(np.percentile(valid_eccs, 25)) if len(valid_eccs) > 0 else 0.85
+    max_ecc_gate = min(0.94, max(0.82, p25_ecc + 0.14))
     med_bg = float(np.median(bgs))
     mad_bg = float(1.4826 * np.median(np.abs(bgs - med_bg)))
 
@@ -475,11 +832,11 @@ def grade_and_filter_frames(metrics_list: list[dict[str, Any]], mode: str = "pho
     decisions = []
     for idx, m in enumerate(metrics_list):
         reasons = []
-        if m["star_count"] < max(5, 0.45 * p85_stars):
+        if m["star_count"] < min_stars:
             reasons.append("clouds_or_low_stars")
-        if m["median_fwhm"] > max(4.2, 1.48 * p25_fwhm):
+        if m["median_fwhm"] > max(7.5, 1.50 * p25_fwhm):
             reasons.append("wind_blur")
-        if m["median_ecc"] > 0.72 and m["star_count"] > 0:
+        if m["median_ecc"] > max_ecc_gate and m["star_count"] > 0:
             reasons.append("star_trailing")
         if m["bg_med"] > med_bg + max(4.0 * mad_bg, 0.08):
             reasons.append("dawn_or_glare_surge")
@@ -525,6 +882,10 @@ def grade_and_filter_frames(metrics_list: list[dict[str, Any]], mode: str = "pho
                     best_sum = w_sum
                     best_window = sub_win
             kept_indices = best_window
+
+        if len(kept_indices) > 120:
+            top_set = set(sorted(kept_indices, key=lambda i: metrics_list[i]["quality_weight"], reverse=True)[:120])
+            kept_indices = [i for i in kept_indices if i in top_set]
 
     return kept_indices, decisions
 
@@ -590,101 +951,179 @@ def build_triangle_descriptors(stars_xy: np.ndarray, k_stars: int = 60, n_nbrs: 
     return np.asarray(descs, dtype=np.float32), tris
 
 
+def _align_low_star_fallback(ref_stars: np.ndarray, tgt_stars: np.ndarray,
+                             max_shift: float = 650.0) -> tuple[Optional[np.ndarray], float, int]:
+    """Rigid/translation fallback when heavy city haze leaves only 1-5 bright sky stars."""
+    n_ref = len(ref_stars)
+    n_tgt = len(tgt_stars)
+    if n_ref < 1 or n_tgt < 1:
+        return None, 99.0, 0
+
+    ref_k = ref_stars[:15]
+    tgt_k = tgt_stars[:15]
+
+    cands = []
+    for ti in range(len(tgt_k)):
+        tx, ty, tf = float(tgt_k[ti, 0]), float(tgt_k[ti, 1]), float(tgt_k[ti, 2])
+        for ri in range(len(ref_k)):
+            rx, ry, rf = float(ref_k[ri, 0]), float(ref_k[ri, 1]), float(ref_k[ri, 2])
+            if rf <= 0 or tf <= 0:
+                continue
+            ratio = tf / rf
+            if ratio < 0.20 or ratio > 5.0:
+                continue
+            dx, dy = rx - tx, ry - ty
+            dist = math.hypot(dx, dy)
+            if dist <= max_shift:
+                cands.append((ti, ri, dx, dy, abs(math.log(ratio)), dist))
+
+    if not cands:
+        return None, 99.0, 0
+
+    best_cluster: list[tuple[int, int, float, float, float, float]] = []
+    for c0 in cands:
+        cluster = []
+        used_t = set()
+        used_r = set()
+        # Sort matches closest to candidate shift vector
+        sorted_c = sorted(cands, key=lambda c: (math.hypot(c[2] - c0[2], c[3] - c0[3]), c[4]))
+        for c in sorted_c:
+            if c[0] in used_t or c[1] in used_r:
+                continue
+            if math.hypot(c[2] - c0[2], c[3] - c0[3]) <= 8.0:
+                used_t.add(c[0])
+                used_r.add(c[1])
+                cluster.append(c)
+        if len(cluster) > len(best_cluster):
+            best_cluster = cluster
+
+    if not best_cluster:
+        c0 = min(cands, key=lambda c: (c[4], c[5]))
+        H = np.array([[1.0, 0.0, c0[2]], [0.0, 1.0, c0[3]], [0.0, 0.0, 1.0]], dtype=np.float64)
+        return H, 0.5, 1
+
+    if len(best_cluster) >= 3:
+        src = np.asarray([tgt_k[c[0], :2] for c in best_cluster], dtype=np.float32)
+        dst = np.asarray([ref_k[c[1], :2] for c in best_cluster], dtype=np.float32)
+        M, _ = cv2.estimateAffinePartial2D(src, dst, method=cv2.LMEDS)
+        if M is not None:
+            sc = math.hypot(float(M[0, 0]), float(M[0, 1]))
+            if 0.96 <= sc <= 1.04:
+                H = np.vstack([M, [0.0, 0.0, 1.0]]).astype(np.float64)
+                proj = cv2.perspectiveTransform(src.reshape(-1, 1, 2), H).reshape(-1, 2)
+                rms = float(np.sqrt(np.mean(np.sum((proj - dst) ** 2, axis=1))))
+                return H, rms, len(best_cluster)
+
+    if len(best_cluster) == 2:
+        p0, p1 = tgt_k[best_cluster[0][0], :2], tgt_k[best_cluster[1][0], :2]
+        q0, q1 = ref_k[best_cluster[0][1], :2], ref_k[best_cluster[1][1], :2]
+        vp = p1 - p0
+        vq = q1 - q0
+        lp = float(np.hypot(vp[0], vp[1]))
+        lq = float(np.hypot(vq[0], vq[1]))
+        if lp > 20.0 and abs(lp - lq) <= 6.0:
+            ang = math.atan2(float(vq[1]), float(vq[0])) - math.atan2(float(vp[1]), float(vp[0]))
+            ca, sa = math.cos(ang), math.sin(ang)
+            pm = 0.5 * (p0 + p1)
+            qm = 0.5 * (q0 + q1)
+            tx = float(qm[0]) - (ca * float(pm[0]) - sa * float(pm[1]))
+            ty = float(qm[1]) - (sa * float(pm[0]) + ca * float(pm[1]))
+            H = np.array([[ca, -sa, tx], [sa, ca, ty], [0.0, 0.0, 1.0]], dtype=np.float64)
+            src = np.vstack([p0, p1]).astype(np.float32)
+            dst = np.vstack([q0, q1]).astype(np.float32)
+            proj = cv2.perspectiveTransform(src.reshape(-1, 1, 2), H).reshape(-1, 2)
+            rms = float(np.sqrt(np.mean(np.sum((proj - dst) ** 2, axis=1))))
+            return H, rms, 2
+
+    dx_m = float(np.median([c[2] for c in best_cluster]))
+    dy_m = float(np.median([c[3] for c in best_cluster]))
+    H = np.array([[1.0, 0.0, dx_m], [0.0, 1.0, dy_m], [0.0, 0.0, 1.0]], dtype=np.float64)
+    return H, 0.5, 1
+
+
 def align_star_fields(ref_stars: np.ndarray, tgt_stars: np.ndarray) -> tuple[Optional[np.ndarray], float, int]:
     """
     Match star-triangle asterisms via cKDTree, fit RANSAC projective homography,
-    and refine via least-squares on all matched inlier centroids.
+    and refine via least-squares on all matched inlier centroids. Falls back to
+    rigid/translation tracking when city haze leaves only 1-5 stars.
     Maps tgt_xy -> ref_xy. Returns (H_3x3, rms_px, n_inliers).
     """
-    if len(ref_stars) < 4 or len(tgt_stars) < 4:
-        return None, 99.0, 0
+    if len(ref_stars) >= 4 and len(tgt_stars) >= 4:
+        ref_desc, ref_tris = build_triangle_descriptors(ref_stars)
+        tgt_desc, tgt_tris = build_triangle_descriptors(tgt_stars)
+        if len(ref_desc) >= 2 and len(tgt_desc) >= 2:
+            tree = cKDTree(ref_desc)
+            dists, idxs = tree.query(tgt_desc, k=1, distance_upper_bound=0.022)
 
-    ref_desc, ref_tris = build_triangle_descriptors(ref_stars)
-    tgt_desc, tgt_tris = build_triangle_descriptors(tgt_stars)
-    if len(ref_desc) < 2 or len(tgt_desc) < 2:
-        return None, 99.0, 0
+            votes: Counter[tuple[int, int]] = Counter()
+            for t_i, (d, r_i) in enumerate(zip(dists, idxs)):
+                if not np.isfinite(d) or r_i >= len(ref_tris):
+                    continue
+                tv0, tv1, tv2 = tgt_tris[t_i]
+                rv0, rv1, rv2 = ref_tris[r_i]
+                votes[(tv0, rv0)] += 1
+                votes[(tv1, rv1)] += 1
+                votes[(tv2, rv2)] += 1
 
-    tree = cKDTree(ref_desc)
-    dists, idxs = tree.query(tgt_desc, k=1, distance_upper_bound=0.022)
+            if votes:
+                used_tgt = set()
+                used_ref = set()
+                src_pts = []
+                dst_pts = []
+                for (ti, ri), cnt in votes.most_common(120):
+                    if cnt < 2 and len(src_pts) >= 12:
+                        break
+                    if ti in used_tgt or ri in used_ref:
+                        continue
+                    used_tgt.add(ti)
+                    used_ref.add(ri)
+                    src_pts.append(tgt_stars[ti, :2])
+                    dst_pts.append(ref_stars[ri, :2])
 
-    votes: Counter[tuple[int, int]] = Counter()
-    for t_i, (d, r_i) in enumerate(zip(dists, idxs)):
-        if not np.isfinite(d) or r_i >= len(ref_tris):
-            continue
-        tv0, tv1, tv2 = tgt_tris[t_i]
-        rv0, rv1, rv2 = ref_tris[r_i]
-        votes[(tv0, rv0)] += 1
-        votes[(tv1, rv1)] += 1
-        votes[(tv2, rv2)] += 1
+                if len(src_pts) >= 4:
+                    src_arr = np.asarray(src_pts, dtype=np.float32)
+                    dst_arr = np.asarray(dst_pts, dtype=np.float32)
 
-    if not votes:
-        return None, 99.0, 0
+                    if len(src_arr) >= 6:
+                        H, mask = cv2.findHomography(src_arr, dst_arr, cv2.RANSAC, 2.8)
+                    else:
+                        M, mask = cv2.estimateAffinePartial2D(src_arr, dst_arr, method=cv2.RANSAC, ransacReprojThreshold=2.8)
+                        H = np.vstack([M, [0.0, 0.0, 1.0]]) if M is not None else None
 
-    # Extract mutually consistent 1-to-1 star correspondences
-    used_tgt = set()
-    used_ref = set()
-    src_pts = []
-    dst_pts = []
-    for (ti, ri), cnt in votes.most_common(120):
-        if cnt < 2 and len(src_pts) >= 12:
-            break
-        if ti in used_tgt or ri in used_ref:
-            continue
-        used_tgt.add(ti)
-        used_ref.add(ri)
-        src_pts.append(tgt_stars[ti, :2])
-        dst_pts.append(ref_stars[ri, :2])
+                    if H is not None and mask is not None:
+                        inl = mask.ravel().astype(bool)
+                        n_inl = int(np.sum(inl))
+                        if n_inl >= 4:
+                            tgt_xy = tgt_stars[:, :2]
+                            ref_xy = ref_stars[:, :2]
+                            proj = cv2.perspectiveTransform(tgt_xy.reshape(-1, 1, 2), H).reshape(-1, 2)
+                            ref_tree = cKDTree(ref_xy)
+                            d2, r2 = ref_tree.query(proj, k=1, distance_upper_bound=2.5)
+                            valid_pairs = np.isfinite(d2)
+                            if int(np.sum(valid_pairs)) >= 6:
+                                src_ref = tgt_xy[valid_pairs]
+                                dst_ref = ref_xy[r2[valid_pairs]]
+                                H2, _ = cv2.findHomography(src_ref, dst_ref, 0)
+                                if H2 is not None:
+                                    H = H2
+                                    proj2 = cv2.perspectiveTransform(src_ref.reshape(-1, 1, 2), H).reshape(-1, 2)
+                                    errs = np.linalg.norm(proj2 - dst_ref, axis=1)
+                                    keep2 = errs <= max(1.5, float(np.median(errs) * 2.5))
+                                    if int(np.sum(keep2)) >= 6:
+                                        H3, _ = cv2.findHomography(src_ref[keep2], dst_ref[keep2], 0)
+                                        if H3 is not None:
+                                            H = H3
+                                            proj3 = cv2.perspectiveTransform(src_ref[keep2].reshape(-1, 1, 2), H).reshape(-1, 2)
+                                            rms = float(np.sqrt(np.mean(np.sum((proj3 - dst_ref[keep2]) ** 2, axis=1))))
+                                            return H.astype(np.float64), rms, int(np.sum(keep2))
+                                    rms = float(np.sqrt(np.mean(errs ** 2)))
+                                    return H.astype(np.float64), rms, int(np.sum(valid_pairs))
 
-    if len(src_pts) < 4:
-        return None, 99.0, 0
+                            proj_in = cv2.perspectiveTransform(src_arr[inl].reshape(-1, 1, 2), H).reshape(-1, 2)
+                            rms = float(np.sqrt(np.mean(np.sum((proj_in - dst_arr[inl]) ** 2, axis=1))))
+                            return H.astype(np.float64), rms, n_inl
 
-    src_arr = np.asarray(src_pts, dtype=np.float32)
-    dst_arr = np.asarray(dst_pts, dtype=np.float32)
-
-    if len(src_arr) >= 6:
-        H, mask = cv2.findHomography(src_arr, dst_arr, cv2.RANSAC, 2.8)
-    else:
-        M, mask = cv2.estimateAffinePartial2D(src_arr, dst_arr, method=cv2.RANSAC, ransacReprojThreshold=2.8)
-        H = np.vstack([M, [0.0, 0.0, 1.0]]) if M is not None else None
-
-    if H is None or mask is None:
-        return None, 99.0, 0
-
-    inl = mask.ravel().astype(bool)
-    n_inl = int(np.sum(inl))
-    if n_inl < 4:
-        return None, 99.0, 0
-
-    # Refine H with ALL detected stars via nearest-neighbor projection matching (tight 2.2 px gate)
-    tgt_xy = tgt_stars[:, :2]
-    ref_xy = ref_stars[:, :2]
-    proj = cv2.perspectiveTransform(tgt_xy.reshape(-1, 1, 2), H).reshape(-1, 2)
-    ref_tree = cKDTree(ref_xy)
-    d2, r2 = ref_tree.query(proj, k=1, distance_upper_bound=2.5)
-    valid_pairs = np.isfinite(d2)
-    if int(np.sum(valid_pairs)) >= 6:
-        src_ref = tgt_xy[valid_pairs]
-        dst_ref = ref_xy[r2[valid_pairs]]
-        H2, mask2 = cv2.findHomography(src_ref, dst_ref, 0)
-        if H2 is not None:
-            H = H2
-            proj2 = cv2.perspectiveTransform(src_ref.reshape(-1, 1, 2), H).reshape(-1, 2)
-            errs = np.linalg.norm(proj2 - dst_ref, axis=1)
-            # Final outlier-trimmed LSQ polish
-            keep2 = errs <= max(1.5, float(np.median(errs) * 2.5))
-            if int(np.sum(keep2)) >= 6:
-                H3, _ = cv2.findHomography(src_ref[keep2], dst_ref[keep2], 0)
-                if H3 is not None:
-                    H = H3
-                    proj3 = cv2.perspectiveTransform(src_ref[keep2].reshape(-1, 1, 2), H).reshape(-1, 2)
-                    rms = float(np.sqrt(np.mean(np.sum((proj3 - dst_ref[keep2]) ** 2, axis=1))))
-                    return H.astype(np.float64), rms, int(np.sum(keep2))
-            rms = float(np.sqrt(np.mean(errs ** 2)))
-            return H.astype(np.float64), rms, int(np.sum(valid_pairs))
-
-    proj_in = cv2.perspectiveTransform(src_arr[inl].reshape(-1, 1, 2), H).reshape(-1, 2)
-    rms = float(np.sqrt(np.mean(np.sum((proj_in - dst_arr[inl]) ** 2, axis=1))))
-    return H.astype(np.float64), rms, n_inl
+    return _align_low_star_fallback(ref_stars, tgt_stars)
 
 
 # ---------------------------------------------------------------------------
@@ -719,26 +1158,49 @@ def stack_aligned_out_of_core(
     offsets: list[np.ndarray],
     shape_hw: tuple[int, int],
     kappa: float = 2.5,
-    strip_rows: int = 256,
+    strip_rows: Optional[int] = None,
+    cuda_engine: Optional[CudaAstroEngine] = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
-    Stack N aligned frames in horizontal strips using mmap_mode='r' so even
-    300+ full 12 MP frames execute within ~1.5 GB RAM.
+    Stack N aligned frames in dynamically sized horizontal strips (CUDA GPU when available,
+    zero-swap CPU fallback otherwise).
     """
     h, w = shape_hw
     n = len(aligned_paths)
+    eng = cuda_engine if cuda_engine is not None else get_cuda_engine()
+    if strip_rows is None:
+        strip_rows = compute_dynamic_strip_rows(n, w, h, eng)
+
     w_arr = np.asarray(weights, dtype=np.float32)
     w_arr = w_arr / max(1e-6, float(np.mean(w_arr)))
+    scales_mat = np.asarray(scales, dtype=np.float32).reshape((n, 3))
+    offsets_mat = np.asarray(offsets, dtype=np.float32).reshape((n, 3))
 
     img_mmaps = [np.load(str(ip), mmap_mode="r") for ip, _ in aligned_paths]
     msk_mmaps = [np.load(str(mp), mmap_mode="r") for _, mp in aligned_paths]
 
     stacked = np.zeros((h, w, 3), dtype=np.float32)
     coverage = np.zeros((h, w), dtype=np.int32)
+    use_cuda = (eng is not None and n <= 256)
+    total_strips = (h + strip_rows - 1) // strip_rows
 
-    for y0 in range(0, h, strip_rows):
+    for strip_idx, y0 in enumerate(range(0, h, strip_rows), 1):
         y1 = min(h, y0 + strip_rows)
         sh = y1 - y0
+        pct = 70 + int(11.0 * strip_idx / max(1, total_strips))
+        emit_progress(pct, f"Stacking strip {strip_idx}/{total_strips} ({'CUDA GPU' if use_cuda else 'CPU'})...")
+
+        if use_cuda:
+            strip_fp16 = np.empty((n, sh, w, 3), dtype=np.float16)
+            mask_u8 = np.empty((n, sh, w), dtype=np.uint8)
+            for i in range(n):
+                mask_u8[i] = (msk_mmaps[i][y0:y1, :] > 0)
+                strip_fp16[i] = img_mmaps[i][y0:y1, :, :]
+            res = eng.winsorized_stack_strip(strip_fp16, mask_u8, w_arr, scales_mat, offsets_mat, kappa)
+            if res is not None:
+                stacked[y0:y1, :, :], coverage[y0:y1, :] = res
+                continue
+
         buf = np.empty((n, sh, w, 3), dtype=np.float32)
         valid_mask = np.empty((n, sh, w), dtype=bool)
 
@@ -755,11 +1217,16 @@ def stack_aligned_out_of_core(
     return stacked, coverage
 
 
-def crop_high_coverage_core(img: np.ndarray, coverage: np.ndarray, min_cov: int) -> np.ndarray:
+def crop_high_coverage_core(img: np.ndarray, coverage: np.ndarray, min_cov: int,
+                            sky_mask: Optional[np.ndarray] = None) -> tuple[np.ndarray, Optional[np.ndarray]]:
     valid = coverage >= max(1, min_cov)
+    if sky_mask is not None and sky_mask.shape == valid.shape:
+        comb = valid & sky_mask
+        if int(np.sum(comb)) >= 10000:
+            valid = comb
     ys, xs = np.nonzero(valid)
     if len(ys) < 100:
-        return img
+        return img, sky_mask
     y0, y1 = int(ys.min()), int(ys.max()) + 1
     x0, x1 = int(xs.min()), int(xs.max()) + 1
     # Ensure even dimensions for downstream video/mosaic ops
@@ -767,17 +1234,19 @@ def crop_high_coverage_core(img: np.ndarray, coverage: np.ndarray, min_cov: int)
         y1 -= 1
     if (x1 - x0) % 2 == 1 and x1 > x0 + 2:
         x1 -= 1
-    return img[y0:y1, x0:x1, :]
+    cropped_mask = sky_mask[y0:y1, x0:x1] if (sky_mask is not None and sky_mask.shape[:2] == img.shape[:2]) else None
+    return img[y0:y1, x0:x1, :], cropped_mask
 
 
 # ---------------------------------------------------------------------------
 # Stage 5: Linear-Space 2D City Light-Pollution Background Extraction (ABE)
 # ---------------------------------------------------------------------------
 
-def fit_city_background_grid(rgb_lin: np.ndarray, grid_nx: int = 16, grid_ny: int = 12) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def fit_city_background_grid(rgb_lin: np.ndarray, grid_nx: int = 16, grid_ny: int = 12,
+                             sky_mask: Optional[np.ndarray] = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Sample local sky background per box using iterative +2.0 sigma upper clipping,
-    automatically rejecting bright nebula/Milky Way boxes.
+    automatically rejecting bright nebula/Milky Way boxes and masked foreground cells.
     Returns (pts_yx_norm, vals_rgb, box_grid_rgb).
     """
     h, w, _ = rgb_lin.shape
@@ -787,12 +1256,22 @@ def fit_city_background_grid(rgb_lin: np.ndarray, grid_nx: int = 16, grid_ny: in
     grid_vals = np.zeros((grid_ny, grid_nx, 3), dtype=np.float32)
     pts = []
     vals = []
+    has_mask = sky_mask is not None and sky_mask.shape == (h, w)
 
     for gy in range(grid_ny):
         y0, y1 = ys_edges[gy], ys_edges[gy + 1]
         for gx in range(grid_nx):
             x0, x1 = xs_edges[gx], xs_edges[gx + 1]
-            cell = rgb_lin[y0:y1:2, x0:x1:2, :].reshape(-1, 3)
+            cell_2d = rgb_lin[y0:y1:2, x0:x1:2, :]
+            if has_mask:
+                m_cell = sky_mask[y0:y1:2, x0:x1:2]
+                if float(np.mean(m_cell)) < 0.50:
+                    continue
+                cell = cell_2d[m_cell]
+            else:
+                cell = cell_2d.reshape(-1, 3)
+            if len(cell) < 16:
+                continue
             cell_bg = np.zeros(3, dtype=np.float32)
             for c in range(3):
                 v = cell[:, c]
@@ -808,6 +1287,9 @@ def fit_city_background_grid(rgb_lin: np.ndarray, grid_nx: int = 16, grid_ny: in
             pts.append(((y0 + y1) * 0.5 / h, (x0 + x1) * 0.5 / w))
             vals.append(cell_bg)
 
+    if len(pts) < 12:
+        return fit_city_background_grid(rgb_lin, grid_nx=grid_nx, grid_ny=grid_ny, sky_mask=None)
+
     pts_arr = np.asarray(pts, dtype=np.float32)
     vals_arr = np.asarray(vals, dtype=np.float32)
 
@@ -816,16 +1298,16 @@ def fit_city_background_grid(rgb_lin: np.ndarray, grid_nx: int = 16, grid_ny: in
     l_med = float(np.median(lum))
     l_mad = max(1e-6, float(1.4826 * np.median(np.abs(lum - l_med))))
     keep = lum <= l_med + 3.0 * l_mad
-    if int(np.sum(keep)) >= max(16, (grid_nx * grid_ny) // 3):
+    if int(np.sum(keep)) >= min(16, len(pts_arr) // 2):
         pts_arr = pts_arr[keep]
         vals_arr = vals_arr[keep]
 
     return pts_arr, vals_arr, grid_vals
 
 
-def evaluate_tps_background(pts_arr: np.ndarray, vals_arr: np.ndarray, h: int, w: int,
-                            smoothing: float = 0.08) -> np.ndarray:
-    """Evaluate 2D Thin-Plate Spline background dome on a fast coarse grid & bicubic-upsample."""
+def evaluate_tps_coarse(pts_arr: np.ndarray, vals_arr: np.ndarray, h: int, w: int,
+                        smoothing: float = 0.08) -> np.ndarray:
+    """Evaluate 2D Thin-Plate Spline background dome on a compact coarse grid."""
     gh_eval = max(32, h // 12)
     gw_eval = max(32, w // 12)
     gy = np.linspace(0.0, 1.0, gh_eval, dtype=np.float32)
@@ -837,14 +1319,47 @@ def evaluate_tps_background(pts_arr: np.ndarray, vals_arr: np.ndarray, h: int, w
     for c in range(3):
         rbf = RBFInterpolator(pts_arr, vals_arr[:, c], kernel="thin_plate_spline", degree=1, smoothing=smoothing)
         bg_coarse[:, :, c] = rbf(query).reshape((gh_eval, gw_eval))
+    return bg_coarse
 
+
+def evaluate_tps_background(pts_arr: np.ndarray, vals_arr: np.ndarray, h: int, w: int,
+                            smoothing: float = 0.08) -> np.ndarray:
+    """Evaluate 2D Thin-Plate Spline background dome on a fast coarse grid & bicubic-upsample."""
+    bg_coarse = evaluate_tps_coarse(pts_arr, vals_arr, h, w, smoothing=smoothing)
     return cv2.resize(bg_coarse, (w, h), interpolation=cv2.INTER_CUBIC).astype(np.float32)
 
 
-def extract_city_background(rgb_lin: np.ndarray, pedestal: float = 0.0015) -> tuple[np.ndarray, np.ndarray]:
+def _extract_color_matrices(meta: dict[str, Any]) -> tuple[tuple[float, float, float], Optional[np.ndarray]]:
+    """Extract validated (ng_r, ng_g, ng_b) gains and row-normalized 3x3 CCM from Camera2 metadata."""
+    ng3 = (1.0, 1.0, 1.0)
+    neutral = meta.get("asShotNeutral")
+    if isinstance(neutral, (list, tuple)) and len(neutral) >= 3:
+        try:
+            r_n, g_n, b_n = float(neutral[0]), float(neutral[1]), float(neutral[2])
+            if 0.1 < r_n < 4.0 and 0.1 < g_n < 4.0 and 0.1 < b_n < 4.0:
+                ng3 = (g_n / r_n, 1.0, g_n / b_n)
+        except Exception:
+            pass
+
+    ccm_mat: Optional[np.ndarray] = None
+    ccm = meta.get("colorCorrectionTransform")
+    if isinstance(ccm, (list, tuple)) and len(ccm) == 9:
+        try:
+            M = np.asarray(ccm, dtype=np.float32).reshape((3, 3))
+            if abs(float(np.linalg.det(M))) > 0.15 and np.max(np.abs(M)) < 6.0:
+                row_sums = np.sum(M, axis=1, keepdims=True)
+                if np.all(np.abs(row_sums) > 0.2):
+                    ccm_mat = (M / row_sums).astype(np.float32)
+        except Exception:
+            pass
+    return ng3, ccm_mat
+
+
+def extract_city_background(rgb_lin: np.ndarray, pedestal: float = 0.0015,
+                            sky_mask: Optional[np.ndarray] = None) -> tuple[np.ndarray, np.ndarray]:
     """Remove 2D additive city light-pollution dome cleanly in linear photon space."""
     h, w, _ = rgb_lin.shape
-    pts, vals, _ = fit_city_background_grid(rgb_lin)
+    pts, vals, _ = fit_city_background_grid(rgb_lin, sky_mask=sky_mask)
     bg_model = evaluate_tps_background(pts, vals, h, w)
     cleaned = np.maximum(rgb_lin - bg_model + pedestal, 0.0).astype(np.float32)
     return cleaned, bg_model
@@ -854,46 +1369,33 @@ def extract_city_background(rgb_lin: np.ndarray, pedestal: float = 0.0015) -> tu
 # Stage 6: Color Calibration, PSF Deconvolution, Lupton asinh Stretch & Denoise
 # ---------------------------------------------------------------------------
 
-def photometric_color_calibration(rgb_lin: np.ndarray, meta: dict[str, Any]) -> np.ndarray:
+def photometric_color_calibration(rgb_lin: np.ndarray, meta: dict[str, Any],
+                                  sky_mask: Optional[np.ndarray] = None) -> np.ndarray:
     """
     Apply sensor white-balance / CCM transform if valid, neutralize sky background,
     balance gains using unsaturated stars, and apply background-masked SCNR.
     """
     out = rgb_lin.astype(np.float32, copy=True)
 
-    # Apply HAL asShotNeutral gains (reciprocal of sensor neutral point)
-    neutral = meta.get("asShotNeutral")
-    if isinstance(neutral, (list, tuple)) and len(neutral) >= 3:
-        try:
-            r_n, g_n, b_n = float(neutral[0]), float(neutral[1]), float(neutral[2])
-            if 0.1 < r_n < 4.0 and 0.1 < g_n < 4.0 and 0.1 < b_n < 4.0:
-                gains = np.array([g_n / r_n, 1.0, g_n / b_n], dtype=np.float32)
-                out *= gains.reshape(1, 1, 3)
-        except Exception:
-            pass
-
-    # Apply Camera2 ColorCorrectionTransform if well-conditioned (preserves natural star colors)
-    ccm = meta.get("colorCorrectionTransform")
-    if isinstance(ccm, (list, tuple)) and len(ccm) == 9:
-        try:
-            M = np.asarray(ccm, dtype=np.float32).reshape((3, 3))
-            if abs(float(np.linalg.det(M))) > 0.15 and np.max(np.abs(M)) < 6.0:
-                # Normalize rows so global luminance is invariant
-                row_sums = np.sum(M, axis=1, keepdims=True)
-                if np.all(np.abs(row_sums) > 0.2):
-                    M = M / row_sums
-                    out = np.maximum(out @ M.T, 0.0)
-        except Exception:
-            pass
+    # Apply HAL asShotNeutral gains & Camera2 CCM
+    ng3, ccm_mat = _extract_color_matrices(meta)
+    if ng3 != (1.0, 1.0, 1.0):
+        out *= np.asarray(ng3, dtype=np.float32).reshape(1, 1, 3)
+    if ccm_mat is not None:
+        out = np.maximum(out @ ccm_mat.T, 0.0)
 
     # Sky background neutralization (equalize RGB sky floor while preserving bright signals)
     pedestal = 0.0015
     sub = out[::2, ::2, :]
-    bg_rgb = np.median(sub, axis=(0, 1))
+    if sky_mask is not None and sky_mask.shape == out.shape[:2]:
+        m_sub = sky_mask[::2, ::2]
+        bg_rgb = np.median(sub[m_sub], axis=0) if np.any(m_sub) else np.median(sub, axis=(0, 1))
+    else:
+        bg_rgb = np.median(sub, axis=(0, 1))
     out = np.maximum(out - bg_rgb.reshape(1, 1, 3) + pedestal, 0.0)
 
     # Star-field photometric white balance from mid-bright unsaturated stars
-    info = detect_stars_and_metrics(out, max_stars=80)
+    info = detect_stars_and_metrics(out, max_stars=80, sky_mask=sky_mask)
     stars = info["stars"]
     if len(stars) >= 8:
         ratios_r = []
@@ -915,17 +1417,20 @@ def photometric_color_calibration(rgb_lin: np.ndarray, meta: dict[str, Any]) -> 
 
     # Background-masked SCNR (removes residual green shot noise in dark sky without altering stars)
     Y = 0.2126 * out[:, :, 0] + 0.7152 * out[:, :, 1] + 0.0722 * out[:, :, 2]
-    y_med = float(np.median(Y[::2, ::2]))
-    y_sig = max(1e-6, float(1.4826 * np.median(np.abs(Y[::2, ::2] - y_med))))
+    y_sub = Y[::2, ::2]
+    y_vals = y_sub[sky_mask[::2, ::2]] if (sky_mask is not None and sky_mask.shape == Y.shape and np.any(sky_mask[::2, ::2])) else y_sub.ravel()
+    y_med = float(np.median(y_vals))
+    y_sig = max(1e-6, float(1.4826 * np.median(np.abs(y_vals - y_med))))
     bg_weight = np.exp(-np.maximum(0.0, Y - y_med) / (3.0 * y_sig)).astype(np.float32)
     scnr_g = np.minimum(out[:, :, 1], 0.5 * (out[:, :, 0] + out[:, :, 2]))
     out[:, :, 1] = out[:, :, 1] * (1.0 - 0.75 * bg_weight) + scnr_g * (0.75 * bg_weight)
     return out.astype(np.float32)
 
 
-def extract_empirical_psf(rgb_lin: np.ndarray, size: int = 15) -> Optional[np.ndarray]:
+def extract_empirical_psf(rgb_lin: np.ndarray, size: int = 15,
+                          sky_mask: Optional[np.ndarray] = None) -> Optional[np.ndarray]:
     """Measure true optical PSF kernel directly by median-stacking isolated stars."""
-    info = detect_stars_and_metrics(rgb_lin, max_stars=40)
+    info = detect_stars_and_metrics(rgb_lin, max_stars=40, sky_mask=sky_mask)
     stars = info["stars"]
     if len(stars) < 4:
         return None
@@ -979,25 +1484,26 @@ def richardson_lucy_masked(rgb_lin: np.ndarray, psf: np.ndarray, iterations: int
 
 
 def lupton_asinh_stretch(rgb_lin: np.ndarray, black_point: Optional[float] = None,
-                        beta: Optional[float] = None, white_point: Optional[float] = None) -> tuple[np.ndarray, dict[str, float]]:
+                        beta: Optional[float] = None, white_point: Optional[float] = None,
+                        sky_mask: Optional[np.ndarray] = None) -> tuple[np.ndarray, dict[str, float]]:
     """
     Color-preserving astronomical Lupton arcsinh stretch followed by sRGB encoding.
     Preserves exact star & nebula RGB chromaticity instead of washing cores white.
     """
     Y = 0.2126 * rgb_lin[:, :, 0] + 0.7152 * rgb_lin[:, :, 1] + 0.0722 * rgb_lin[:, :, 2]
     sub = Y[::2, ::2]
-    med = float(np.median(sub))
-    sig = max(1e-6, float(1.4826 * np.median(np.abs(sub - med))))
+    sub_vals = sub[sky_mask[::2, ::2]] if (sky_mask is not None and sky_mask.shape == Y.shape and np.any(sky_mask[::2, ::2])) else sub.ravel()
+    med = float(np.median(sub_vals))
+    sig = max(1e-6, float(1.4826 * np.median(np.abs(sub_vals - med))))
 
     if black_point is None:
-        black_point = max(0.0, med - 1.2 * sig)
+        black_point = max(0.0, med - 0.55 * sig)
     if white_point is None:
-        p999 = float(np.percentile(sub, 99.95))
-        white_point = max(black_point + 0.25, p999 - black_point)
+        p999 = float(np.percentile(sub_vals, 99.95))
+        white_point = max(black_point + 0.06, p999 - black_point)
     if beta is None:
-        # Target clean sky pedestal around ~0.075 display luminance while amplifying faint stars
         span = max(sig * 65.0, 0.005)
-        beta = float(np.clip(4.5 / span, 6.0, 220.0))
+        beta = float(np.clip(4.5 / span, 6.0, 95.0))
 
     rgb_sub = np.maximum(rgb_lin - black_point, 0.0)
     I = 0.2126 * rgb_sub[:, :, 0] + 0.7152 * rgb_sub[:, :, 1] + 0.0722 * rgb_sub[:, :, 2]
@@ -1052,66 +1558,99 @@ def run_deep_sky_photo(
     aligned_dir.mkdir(parents=True, exist_ok=True)
 
     tier = int(session_meta.get("tier", 1))
+    cuda_engine = get_cuda_engine()
     emit_progress(5, f"Building calibration master dark ({len(dark_paths)} dark frames)...")
     master_dark = build_or_load_master_dark(dark_paths, session_meta, out_dir, tier)
+    sky_mask = compute_static_foreground_mask(light_paths, session_meta, master_dark, cuda_engine=cuda_engine)
 
-    calibrated_dir = work_dir / "calibrated"
-    shutil.rmtree(calibrated_dir, ignore_errors=True)
-    calibrated_dir.mkdir(parents=True, exist_ok=True)
-
-    metrics_list = []
-    cal_paths = []
-    metas_list = []
     n_total = len(light_paths)
-    for idx, lp in enumerate(light_paths):
-        pct = 8 + int(28.0 * (idx + 1) / max(1, n_total))
-        emit_progress(pct, f"Calibrating & grading frame {idx + 1}/{n_total}...")
-        rgb_lin, fm = calibrate_frame(lp, session_meta, master_dark)
-        m = detect_stars_and_metrics(rgb_lin)
+    max_workers = min(6, os.cpu_count() or 4)
+    graded_cache: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
+
+    def _grade_one(idx: int) -> tuple[int, dict[str, Any], dict[str, Any]]:
+        rgb_lin, fm = calibrate_frame(light_paths[idx], session_meta, master_dark, cuda_engine=cuda_engine)
+        m = detect_stars_and_metrics(rgb_lin, sky_mask=sky_mask)
         m["timestampNs"] = fm.get("timestampNs", idx * 10_000_000_000)
         m["exposureNs"] = fm.get("exposureNs", session_meta.get("exposureMs", 6000) * 1_000_000)
-        metrics_list.append(m)
-        metas_list.append(fm)
+        return idx, m, fm
 
-        cp = calibrated_dir / f"cal_{idx:06d}.npy"
-        np.save(cp, rgb_lin.astype(np.float32))
-        cal_paths.append(cp)
+    # Fast coarse scan on huge overnight sessions (>400 frames) to isolate the clearest 60-min window without 250 GB disk bloat
+    eval_indices = list(range(n_total))
+    if n_total > 400 and mode == "overnight":
+        step = max(2, n_total // 250)
+        coarse_idxs = list(range(0, n_total, step))
+        emit_progress(8, f"Fast sky-quality survey ({len(coarse_idxs)} samples across {n_total} frames)...")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for done_c, (gi, m, fm) in enumerate(pool.map(_grade_one, coarse_idxs), 1):
+                graded_cache[gi] = (m, fm)
+                if done_c % 20 == 0 or done_c == len(coarse_idxs):
+                    pct = 8 + int(12.0 * done_c / len(coarse_idxs))
+                    emit_progress(pct, f"Sky survey {done_c}/{len(coarse_idxs)} samples...")
 
-    kept_idxs, grade_decisions = grade_and_filter_frames(metrics_list, mode=mode)
-    emit_progress(40, f"Quality grader kept {len(kept_idxs)}/{n_total} sharp sky frames...")
+        coarse_kept, _ = grade_and_filter_frames([graded_cache[i][0] for i in coarse_idxs], mode="overnight")
+        if coarse_kept:
+            sel_ts = [float(graded_cache[coarse_idxs[k]][0]["timestampNs"]) for k in coarse_kept]
+            t_lo = min(sel_ts) - 120.0 * 1e9
+            t_hi = max(sel_ts) + 120.0 * 1e9
+            win_idxs = []
+            for idx, lp in enumerate(light_paths):
+                fm_fast = graded_cache[idx][1] if idx in graded_cache else load_frame_meta(lp, session_meta)
+                ts_val = float(fm_fast.get("timestampNs", idx * 10_000_000_000))
+                if t_lo <= ts_val <= t_hi:
+                    win_idxs.append(idx)
+            if len(win_idxs) >= 12:
+                eval_indices = win_idxs[:500]
+            else:
+                lo_i = coarse_idxs[min(coarse_kept)]
+                hi_i = coarse_idxs[max(coarse_kept)]
+                eval_indices = list(range(max(0, lo_i - step), min(n_total, hi_i + step + 1)))[:500]
 
-    # Choose best frame near the temporal midpoint as alignment reference
+    remaining_to_grade = [i for i in eval_indices if i not in graded_cache]
+    if remaining_to_grade:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for done_i, (gi, m, fm) in enumerate(pool.map(_grade_one, remaining_to_grade), 1):
+                graded_cache[gi] = (m, fm)
+                if done_i % 10 == 0 or done_i == len(remaining_to_grade):
+                    pct = 20 + int(18.0 * done_i / max(1, len(remaining_to_grade)))
+                    emit_progress(pct, f"Grading sky frames {done_i}/{len(remaining_to_grade)}...")
+
+    metrics_map: dict[int, dict[str, Any]] = {i: graded_cache[i][0] for i in eval_indices}
+    metas_map: dict[int, dict[str, Any]] = {i: graded_cache[i][1] for i in eval_indices}
+    eval_metrics = [metrics_map[i] for i in eval_indices]
+
+    kept_local, local_decisions = grade_and_filter_frames(eval_metrics, mode=mode)
+    kept_idxs = [eval_indices[k] for k in kept_local]
+    decision_by_orig: dict[int, dict[str, Any]] = {}
+    for k_loc, dec in enumerate(local_decisions):
+        orig_i = eval_indices[k_loc]
+        d_copy = dict(dec)
+        d_copy["index"] = orig_i
+        decision_by_orig[orig_i] = d_copy
+
+    emit_progress(40, f"Quality grader selected {len(kept_idxs)} sharpest frames from {n_total} captured...")
+
+    # Choose best frame near the temporal midpoint (preferring highest sky star count) as reference
     mid_lo = len(kept_idxs) // 3
     mid_hi = max(mid_lo + 1, (2 * len(kept_idxs)) // 3 + 1)
     ref_candidates = kept_idxs[mid_lo:mid_hi]
-    ref_idx = max(ref_candidates, key=lambda i: metrics_list[i]["quality_weight"])
+    ref_idx = max(ref_candidates, key=lambda i: (metrics_map[i]["star_count"], metrics_map[i]["quality_weight"]))
 
-    ref_rgb = np.load(cal_paths[ref_idx]).astype(np.float32)
+    ref_rgb, _ = calibrate_frame(light_paths[ref_idx], session_meta, master_dark, cuda_engine=cuda_engine)
     h, w, _ = ref_rgb.shape
-    ref_stars = metrics_list[ref_idx]["stars"]
+    ref_stars = metrics_map[ref_idx]["stars"]
+    max_rms = 2.4 if metrics_map[ref_idx]["median_fwhm"] > 4.2 else 1.5
+    min_req_inliers = 1 if len(ref_stars) < 6 else 4
 
-    aligned_pairs = []
-    aligned_weights = []
-    aligned_scales = []
-    aligned_offsets = []
-    reg_rms_list = []
-    kept_exp_ns = 0
-
-    for step_i, ki in enumerate(kept_idxs):
-        pct = 42 + int(24.0 * (step_i + 1) / max(1, len(kept_idxs)))
-        emit_progress(pct, f"Astrometric star-triangle alignment {step_i + 1}/{len(kept_idxs)}...")
-        tgt_rgb = ref_rgb if ki == ref_idx else np.load(cal_paths[ki]).astype(np.float32)
+    def _align_and_save(ki: int):
+        tgt_rgb = ref_rgb if ki == ref_idx else calibrate_frame(light_paths[ki], session_meta, master_dark, cuda_engine=cuda_engine)[0]
         if ki == ref_idx:
             warped = tgt_rgb
             mask = np.ones((h, w), dtype=np.uint8)
             rms = 0.0
         else:
-            H, rms, n_inl = align_star_fields(ref_stars, metrics_list[ki]["stars"])
-            if H is None or rms > 1.25 or n_inl < 4:
-                grade_decisions[ki]["keep"] = False
-                grade_decisions[ki]["reasons"].append(f"align_failed_rms_{rms:.2f}")
-                continue
-            reg_rms_list.append(rms)
+            H, rms, n_inl = align_star_fields(ref_stars, metrics_map[ki]["stars"])
+            if H is None or rms > max_rms or n_inl < min_req_inliers:
+                return ki, False, rms, None
             warped = cv2.warpPerspective(
                 tgt_rgb, H, (w, h),
                 flags=cv2.INTER_LANCZOS4,
@@ -1130,47 +1669,81 @@ def run_deep_sky_photo(
         sc, off = compute_overlap_photometry(ref_rgb, warped, mask)
         ap_img = aligned_dir / f"aln_{ki:06d}.npy"
         ap_msk = aligned_dir / f"msk_{ki:06d}.npy"
-        np.save(ap_img, warped.astype(np.float32))
+        np.save(ap_img, warped.astype(np.float16))
         np.save(ap_msk, mask)
+        return ki, True, rms, (ap_img, ap_msk, sc, off)
 
+    aligned_pairs = []
+    aligned_weights = []
+    aligned_scales = []
+    aligned_offsets = []
+    reg_rms_list = []
+    kept_exp_ns = 0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max_workers)) as pool:
+        for step_i, (ki, ok, rms, res_tup) in enumerate(pool.map(_align_and_save, kept_idxs), 1):
+            pct = 42 + int(24.0 * step_i / max(1, len(kept_idxs)))
+            emit_progress(pct, f"Astrometric star-triangle alignment {step_i}/{len(kept_idxs)}...")
+            if not ok or res_tup is None:
+                if ki in decision_by_orig:
+                    decision_by_orig[ki]["keep"] = False
+                    decision_by_orig[ki]["reasons"].append(f"align_failed_rms_{rms:.2f}")
+                continue
+            if ki != ref_idx:
+                reg_rms_list.append(rms)
+            ap_img, ap_msk, sc, off = res_tup
+            aligned_pairs.append((ap_img, ap_msk))
+            aligned_weights.append(max(1e-4, metrics_map[ki]["quality_weight"]))
+            aligned_scales.append(sc)
+            aligned_offsets.append(off)
+            kept_exp_ns += int(metrics_map[ki].get("exposureNs", 0))
+
+    if not aligned_pairs:
+        mask = np.ones((h, w), dtype=np.uint8)
+        ap_img = aligned_dir / f"aln_{ref_idx:06d}.npy"
+        ap_msk = aligned_dir / f"msk_{ref_idx:06d}.npy"
+        np.save(ap_img, ref_rgb.astype(np.float16))
+        np.save(ap_msk, mask)
         aligned_pairs.append((ap_img, ap_msk))
-        aligned_weights.append(max(1e-4, metrics_list[ki]["quality_weight"]))
-        aligned_scales.append(sc)
-        aligned_offsets.append(off)
-        kept_exp_ns += int(metrics_list[ki].get("exposureNs", 0))
+        aligned_weights.append(max(1e-4, metrics_map[ref_idx]["quality_weight"]))
+        aligned_scales.append(np.ones(3, dtype=np.float32))
+        aligned_offsets.append(np.zeros(3, dtype=np.float32))
+        kept_exp_ns += int(metrics_map[ref_idx].get("exposureNs", 0))
 
     emit_progress(70, f"Winsorized Kappa-Sigma stacking {len(aligned_pairs)} registered frames...")
     stacked, coverage = stack_aligned_out_of_core(
-        aligned_pairs, aligned_weights, aligned_scales, aligned_offsets, (h, w), kappa=2.5
+        aligned_pairs, aligned_weights, aligned_scales, aligned_offsets, (h, w),
+        kappa=2.5, cuda_engine=cuda_engine,
     )
     min_cov = max(1, int(math.floor(0.45 * len(aligned_pairs))))
-    stacked = crop_high_coverage_core(stacked, coverage, min_cov)
+    stacked, sky_mask_crop = crop_high_coverage_core(stacked, coverage, min_cov, sky_mask=sky_mask)
 
     emit_progress(82, "Removing 2D city light-pollution skyglow dome in linear space...")
-    clean_lin, bg_dome = extract_city_background(stacked)
+    clean_lin, bg_dome = extract_city_background(stacked, sky_mask=sky_mask_crop)
     bg_dome_mean = [round(float(x), 6) for x in np.mean(bg_dome, axis=(0, 1))]
 
     emit_progress(88, "Photometric star-field white balance & SCNR...")
-    cal_lin = photometric_color_calibration(clean_lin, metas_list[ref_idx])
+    cal_lin = photometric_color_calibration(clean_lin, metas_map[ref_idx], sky_mask=sky_mask_crop)
 
     if psf_sharpen:
-        psf = extract_empirical_psf(cal_lin)
+        psf = extract_empirical_psf(cal_lin, sky_mask=sky_mask_crop)
         if psf is not None:
             emit_progress(91, "Applying masked empirical-PSF Richardson-Lucy deconvolution...")
             cal_lin = richardson_lucy_masked(cal_lin, psf, iterations=5)
 
     # Measure SNR & FWHM on final calibrated linear master
-    final_metrics = detect_stars_and_metrics(cal_lin)
-    single_sigma = max(1e-6, float(metrics_list[ref_idx]["bg_sigma"]))
+    final_metrics = detect_stars_and_metrics(cal_lin, sky_mask=sky_mask_crop)
+    single_sigma = max(1e-6, float(metrics_map[ref_idx]["bg_sigma"]))
     final_sigma = max(1e-6, float(final_metrics["bg_sigma"]))
     snr_gain = single_sigma / final_sigma
+    grade_decisions = [decision_by_orig[k] for k in sorted(decision_by_orig.keys())]
 
     # Save 32-bit Linear Master TIFF (before non-linear stretch)
     lin_tiff_path = out_dir / f"PocketCam_Astro_{session_id}_linear.tiff"
     tifffile.imwrite(str(lin_tiff_path), cal_lin.astype(np.float32))
 
     emit_progress(95, "Lupton arcsinh color stretch & CIELAB chroma denoise...")
-    srgb_stretched, stretch_params = lupton_asinh_stretch(cal_lin)
+    srgb_stretched, stretch_params = lupton_asinh_stretch(cal_lin, sky_mask=sky_mask_crop)
     srgb_final = lab_chroma_denoise(srgb_stretched)
 
     # Save 16-bit lossless PNG (RGB -> BGR uint16) & high-quality JPG
@@ -1211,7 +1784,6 @@ def run_deep_sky_photo(
     report["outputs"]["report"] = str(report_path)
 
     shutil.rmtree(aligned_dir, ignore_errors=True)
-    shutil.rmtree(calibrated_dir, ignore_errors=True)
     return report
 
 
@@ -1231,6 +1803,9 @@ def run_timelapse_and_trails(
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     tier = int(session_meta.get("tier", 1))
+    cuda_engine = get_cuda_engine()
+    if cuda_engine is not None:
+        cuda_engine.reset_trails()
     master_dark = build_or_load_master_dark(dark_paths, session_meta, out_dir, tier)
 
     # Group frames by burstGroup (or sequential burstSize chunks)
@@ -1258,54 +1833,45 @@ def run_timelapse_and_trails(
         groups.append(cur_grp)
 
     n_tl = len(groups)
-    emit_progress(10, f"Calibrating {n_tl} timelapse frames (city-glow model pass)...")
+    max_workers = min(6, os.cpu_count() or 4)
+    emit_progress(10, f"Surveying {n_tl} timelapse bursts for flicker-free exposure scaling...")
 
-    # Pass 1: calibrate bursts, fit low-res 16x12 skyglow & luminance statistics
-    bg_surfaces = []
-    sky_meds = []
-    sky_sigs = []
-    cal_temp_dir = out_dir / f".tl_tmp_{session_id}"
-    shutil.rmtree(cal_temp_dir, ignore_errors=True)
-    cal_temp_dir.mkdir(parents=True, exist_ok=True)
-    tl_npy_paths = []
-    ref_meta = load_frame_meta(light_paths[0], session_meta)
-
-    for gi, g_paths in enumerate(groups):
-        pct = 12 + int(40.0 * (gi + 1) / max(1, n_tl))
-        emit_progress(pct, f"Calibrating timelapse burst {gi + 1}/{n_tl}...")
+    def _calibrate_burst(g_paths: list[Path]) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
         burst_arrs = []
+        last_fm = session_meta
         for p in g_paths:
-            rgb_lin, fm = calibrate_frame(p, session_meta, master_dark)
+            rgb_lin, fm = calibrate_frame(p, session_meta, master_dark, cuda_engine=cuda_engine)
             burst_arrs.append(rgb_lin)
+            last_fm = fm
+        if len(burst_arrs) == 2:
+            tl_lin = (0.5 * (burst_arrs[0] + burst_arrs[1])).astype(np.float32)
+        elif len(burst_arrs) > 2:
+            tl_lin = winsorized_sigma_clip_stack(np.stack(burst_arrs, axis=0), kappa=2.3)
+        else:
+            tl_lin = burst_arrs[0]
+        _, _, grid_vals = fit_city_background_grid(tl_lin)
+        return tl_lin, grid_vals, last_fm
+
+    # Fast calibration pass on <= 16 sampled bursts to lock stable stretch gain & dimensions (0 GB temp disk!)
+    sample_indices = sorted(set(np.linspace(0, n_tl - 1, min(16, n_tl), dtype=int).tolist()))
+    sky_sigs = []
+    src_h, src_w = 0, 0
+    ref_meta = load_frame_meta(light_paths[0], session_meta)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        for tl_lin, _grid_vals, fm in pool.map(_calibrate_burst, [groups[i] for i in sample_indices]):
+            src_h, src_w, _ = tl_lin.shape
             ref_meta = fm
-        tl_lin = winsorized_sigma_clip_stack(np.stack(burst_arrs, axis=0), kappa=2.3) if len(burst_arrs) > 1 else burst_arrs[0]
+            Y = 0.2126 * tl_lin[:, :, 0] + 0.7152 * tl_lin[:, :, 1] + 0.0722 * tl_lin[:, :, 2]
+            med = float(np.median(Y[::4, ::4]))
+            sig = max(1e-6, float(1.4826 * np.median(np.abs(Y[::4, ::4] - med))))
+            sky_sigs.append(sig)
 
-        pts, vals, grid_vals = fit_city_background_grid(tl_lin)
-        bg_surfaces.append((pts, vals))
-        Y = 0.2126 * tl_lin[:, :, 0] + 0.7152 * tl_lin[:, :, 1] + 0.0722 * tl_lin[:, :, 2]
-        med = float(np.median(Y[::4, ::4]))
-        sig = max(1e-6, float(1.4826 * np.median(np.abs(Y[::4, ::4] - med))))
-        sky_meds.append(med)
-        sky_sigs.append(sig)
-
-        tp = cal_temp_dir / f"tl_{gi:06d}.npy"
-        np.save(tp, tl_lin.astype(np.float32))
-        tl_npy_paths.append(tp)
-
-    # Temporal Savitzky-Golay smoothing across sequence to prevent sky pumping/flicker
-    if n_tl >= 5:
-        win = min(11, n_tl if n_tl % 2 == 1 else n_tl - 1)
-        win = max(5, win)
-        sigs_sm = savgol_filter(np.asarray(sky_sigs, dtype=np.float32), window_length=win, polyorder=2)
-    else:
-        sigs_sm = np.asarray(sky_sigs, dtype=np.float32)
-
-    # Compute target 4K video dimensions matching source aspect ratio (even numbers)
-    sample_arr = np.load(tl_npy_paths[0])
-    src_h, src_w, _ = sample_arr.shape
     out_w = 3840 if src_w >= src_h else 2160
     out_h = int(round((out_w * src_h / src_w) / 2.0) * 2)
 
+    cal_temp_dir = out_dir / f".tl_tmp_{session_id}"
+    shutil.rmtree(cal_temp_dir, ignore_errors=True)
+    cal_temp_dir.mkdir(parents=True, exist_ok=True)
     out_mp4 = out_dir / f"PocketCam_AstroTimelapse_{session_id}.mp4"
     tmp_mp4 = cal_temp_dir / "render.mp4"
     encoder = select_hw_encoder()
@@ -1326,28 +1892,87 @@ def run_timelapse_and_trails(
     proc = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     trails_accum = None
 
-    med_sig = max(1e-5, float(np.median(sigs_sm)))
+    med_sig = max(1e-5, float(np.median(sky_sigs))) if sky_sigs else 0.008
     stable_beta = float(np.clip(4.5 / max(med_sig * 65.0, 0.005), 6.0, 180.0))
+    ng3, ccm9 = _extract_color_matrices(ref_meta)
+    ng_vec = np.asarray(ng3, dtype=np.float32).reshape((1, 1, 3))
+
+    # Fixed normalized (y, x) center grid matching fit_city_background_grid (16x12)
+    grid_nx, grid_ny = 16, 12
+    xs_edges = np.linspace(0, src_w, grid_nx + 1, dtype=int)
+    ys_edges = np.linspace(0, src_h, grid_ny + 1, dtype=int)
+    pts_full = np.asarray(
+        [
+            ((ys_edges[gy] + ys_edges[gy + 1]) * 0.5 / src_h, (xs_edges[gx] + xs_edges[gx + 1]) * 0.5 / src_w)
+            for gy in range(grid_ny)
+            for gx in range(grid_nx)
+        ],
+        dtype=np.float32,
+    )
+    ema_grid: Optional[np.ndarray] = None
+    batch_size = 12
+    global_idx = 0
 
     try:
-        for gi, tp in enumerate(tl_npy_paths):
-            pct = 55 + int(40.0 * (gi + 1) / max(1, n_tl))
-            emit_progress(pct, f"Rendering city-clean 4K timelapse frame {gi + 1}/{n_tl}...")
-            tl_lin = np.load(tp).astype(np.float32)
-            pts, vals = bg_surfaces[gi]
-            bg_model = evaluate_tps_background(pts, vals, src_h, src_w)
-            clean_lin = np.maximum(tl_lin - bg_model + 0.0015, 0.0).astype(np.float32)
-            cal_lin = photometric_color_calibration(clean_lin, ref_meta)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for b_start in range(0, n_tl, batch_size):
+                batch_groups = groups[b_start : b_start + batch_size]
+                for tl_lin, grid_vals, _fm in pool.map(_calibrate_burst, batch_groups):
+                    global_idx += 1
+                    pct = 15 + int(80.0 * global_idx / max(1, n_tl))
+                    emit_progress(
+                        pct,
+                        f"Rendering city-clean 4K timelapse frame {global_idx}/{n_tl} ({'CUDA GPU' if cuda_engine else 'CPU'})...",
+                    )
 
-            srgb, _ = lupton_asinh_stretch(cal_lin, black_point=0.0005, beta=stable_beta, white_point=0.65)
-            srgb_dn = lab_chroma_denoise(srgb)
-            u8_full = np.clip(np.round(srgb_dn * 255.0), 0, 255).astype(np.uint8)
+                    ema_grid = grid_vals if ema_grid is None else (0.75 * ema_grid + 0.25 * grid_vals)
+                    vals_flat = ema_grid.reshape(-1, 3)
+                    lum = 0.2126 * vals_flat[:, 0] + 0.7152 * vals_flat[:, 1] + 0.0722 * vals_flat[:, 2]
+                    l_med = float(np.median(lum))
+                    l_mad = max(1e-6, float(1.4826 * np.median(np.abs(lum - l_med))))
+                    keep = lum <= l_med + 3.0 * l_mad
+                    if int(np.sum(keep)) >= max(16, (grid_nx * grid_ny) // 3):
+                        pts_use = pts_full[keep]
+                        vals_use = vals_flat[keep]
+                    else:
+                        pts_use = pts_full
+                        vals_use = vals_flat
 
-            if star_trails:
-                trails_accum = u8_full.copy() if trails_accum is None else np.maximum(trails_accum, u8_full)
+                    bg_coarse = evaluate_tps_coarse(pts_use, vals_use, src_h, src_w)
+                    if cuda_engine is not None:
+                        sub_lin = tl_lin[::4, ::4, :]
+                        sh_s, sw_s, _ = sub_lin.shape
+                        sub_bg = cv2.resize(bg_coarse, (sw_s, sh_s), interpolation=cv2.INTER_LINEAR)
+                        sub_cal = np.maximum(sub_lin - sub_bg + 0.0015, 0.0) * ng_vec
+                        if ccm9 is not None:
+                            sub_cal = np.maximum(sub_cal @ ccm9.T, 0.0)
+                        sky3_arr = np.median(sub_cal[::2, ::2, :], axis=(0, 1))
+                        sky3 = (float(sky3_arr[0]), float(sky3_arr[1]), float(sky3_arr[2]))
+                        sub_cal = np.maximum(sub_cal - sky3_arr.reshape(1, 1, 3) + 0.0015, 0.0)
+                        Y_sub = 0.2126 * sub_cal[::2, ::2, 0] + 0.7152 * sub_cal[::2, ::2, 1] + 0.0722 * sub_cal[::2, ::2, 2]
+                        y_med = float(np.median(Y_sub))
+                        y_sig = max(1e-6, float(1.4826 * np.median(np.abs(Y_sub - y_med))))
+                        u8_4k = cuda_engine.postprocess_timelapse(
+                            tl_lin, bg_coarse, out_h, out_w, ng3, ccm9, sky3,
+                            1.0, 1.0, y_med, y_sig, 0.0005, stable_beta, 0.65, star_trails,
+                        )
+                        if u8_4k is not None:
+                            proc.stdin.write(u8_4k.tobytes())
+                            continue
 
-            u8_4k = cv2.resize(u8_full, (out_w, out_h), interpolation=cv2.INTER_AREA)
-            proc.stdin.write(u8_4k.tobytes())
+                    bg_model = cv2.resize(bg_coarse, (src_w, src_h), interpolation=cv2.INTER_CUBIC).astype(np.float32)
+                    clean_lin = np.maximum(tl_lin - bg_model + 0.0015, 0.0).astype(np.float32)
+                    cal_lin = photometric_color_calibration(clean_lin, ref_meta)
+
+                    srgb, _ = lupton_asinh_stretch(cal_lin, black_point=0.0005, beta=stable_beta, white_point=0.65)
+                    srgb_dn = lab_chroma_denoise(srgb)
+                    u8_full = np.clip(np.round(srgb_dn * 255.0), 0, 255).astype(np.uint8)
+
+                    if star_trails:
+                        trails_accum = u8_full.copy() if trails_accum is None else np.maximum(trails_accum, u8_full)
+
+                    u8_4k = cv2.resize(u8_full, (out_w, out_h), interpolation=cv2.INTER_AREA)
+                    proc.stdin.write(u8_4k.tobytes())
     finally:
         if proc.stdin:
             proc.stdin.close()
@@ -1362,10 +1987,13 @@ def run_timelapse_and_trails(
     shutil.move(str(tmp_mp4), str(out_mp4))
     res_info: dict[str, Any] = {"timelapseMp4": str(out_mp4), "timelapseFrames": n_tl, "encoder": encoder}
 
-    if star_trails and trails_accum is not None:
-        trails_path = out_dir / f"PocketCam_StarTrails_{session_id}.jpg"
-        Image.fromarray(trails_accum, mode="RGB").save(str(trails_path), quality=96, subsampling=0)
-        res_info["starTrailsJpg"] = str(trails_path)
+    if star_trails:
+        if trails_accum is None and cuda_engine is not None:
+            trails_accum = cuda_engine.get_trails(src_h, src_w)
+        if trails_accum is not None:
+            trails_path = out_dir / f"PocketCam_StarTrails_{session_id}.jpg"
+            Image.fromarray(trails_accum, mode="RGB").save(str(trails_path), quality=96, subsampling=0)
+            res_info["starTrailsJpg"] = str(trails_path)
 
     shutil.rmtree(cal_temp_dir, ignore_errors=True)
     return res_info
@@ -1443,6 +2071,10 @@ def process_session(
             rep = run_deep_sky_photo(light_paths, dark_paths, session_meta, out_dir, work_dir, session_id, mode="photo", psf_sharpen=psf_sharpen)
             summary.update(rep)
             emit_progress(100, f"Astro Photo ready: {Path(rep['outputs']['jpg']).name}")
+        elif mode == "overnight_photo":
+            rep = run_deep_sky_photo(light_paths, dark_paths, session_meta, out_dir, work_dir, session_id, mode="overnight", psf_sharpen=psf_sharpen)
+            summary.update(rep)
+            emit_progress(100, f"Overnight Photo ready: {Path(rep['outputs']['jpg']).name}")
         elif mode == "timelapse":
             tl = run_timelapse_and_trails(light_paths, dark_paths, session_meta, out_dir, session_id, star_trails=star_trails)
             summary["outputs"].update(tl)
@@ -1474,7 +2106,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="PocketCam Scientific Astrophotography Processor")
     parser.add_argument("--session-dir", type=Path, help="Incoming raw session directory")
     parser.add_argument("--out-dir", type=Path, default=Path.cwd() / "videos" / "astro", help="Output directory")
-    parser.add_argument("--mode", default="auto", choices=["auto", "photo", "timelapse", "overnight", "darks"])
+    parser.add_argument("--mode", default="auto", choices=["auto", "photo", "overnight_photo", "timelapse", "overnight", "darks"])
     parser.add_argument("--keep-raw", action="store_true", help="Keep incoming raw frames after processing")
     parser.add_argument("--no-star-trails", action="store_true", help="Skip bonus Star-Trails composite")
     parser.add_argument("--no-psf", action="store_true", help="Skip subtle empirical PSF sharpening")

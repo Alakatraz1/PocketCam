@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -279,10 +280,23 @@ class StreamController:
         self._install_blocked_serials = {}  # serial -> message
         self._forwarded_serial = ""
 
+    def _check_orphaned_astro_sessions(self):
+        try:
+            if not ASTRO_DIR.exists():
+                return
+            for p in sorted(ASTRO_DIR.glob(".incoming_*")):
+                if p.is_dir():
+                    raw_cnt = len(list(p.glob("*.rawz"))) + len(list(p.glob("*.jpg")))
+                    if raw_cnt > 0:
+                        print(f"[astro] Found un-processed captured session {p.name} ({raw_cnt} frames) in {ASTRO_DIR}", flush=True)
+        except Exception as e:
+            print(f"[astro] Orphan scan warning: {e}", flush=True)
+
     def start(self):
         if self.running:
             return
         self.running = True
+        self._check_orphaned_astro_sessions()
         self._worker_thread = threading.Thread(target=self._SupervisorLoop, daemon=True)
         self._worker_thread.start()
 
@@ -738,7 +752,43 @@ class StreamController:
                     astro_count = 0
 
         except (EOFError, OSError):
-            pass
+            if audio_fp:
+                try:
+                    audio_fp.flush()
+                    audio_fp.close()
+                except Exception:
+                    pass
+                audio_fp = None
+            if session_kind == "astro" and incoming_dir and astro_count >= 1:
+                print(
+                    f"[astro] Spool disconnected unexpectedly after {astro_count} frames — auto-recovering & processing captured data!",
+                    flush=True,
+                )
+                meta_copy = dict(session_meta or {})
+                dir_copy = incoming_dir
+                cnt_copy = astro_count
+                threading.Thread(
+                    target=self._run_astro_processor,
+                    args=(meta_copy, dir_copy, cnt_copy),
+                    daemon=True,
+                ).start()
+                incoming_dir = None
+                astro_count = 0
+            elif session_kind == "4k" and incoming_dir and len(frames_list) >= 5:
+                print(
+                    f"[4k_studio] Spool disconnected unexpectedly after {len(frames_list)} frames — auto-recovering 4K video!",
+                    flush=True,
+                )
+                meta_copy = dict(session_meta or {})
+                dir_copy = incoming_dir
+                flist_copy = list(frames_list)
+                threading.Thread(
+                    target=self._master_4k_video,
+                    args=(meta_copy, dir_copy, flist_copy),
+                    daemon=True,
+                ).start()
+                incoming_dir = None
+                frames_list = []
         finally:
             if audio_fp:
                 try:
@@ -985,114 +1035,119 @@ class StreamController:
         usb_serial = ""
         last_wake_ts = 0.0
         while self.running:
-            if not self._ensure_bridge():
-                time.sleep(1.5)
-                continue
+            try:
+                if not self._ensure_bridge():
+                    time.sleep(1.5)
+                    continue
 
-            if self.mode == "usb":
-                if self.ctrl_sock is None:
-                    ok, info = self._prepare_usb_device()
-                    if not ok:
+                if self.mode == "usb":
+                    if self.ctrl_sock is None:
+                        ok, info = self._prepare_usb_device()
+                        if not ok:
+                            self._close_ctrl()
+                            self._close_spool()
+                            self._stop_ffmpeg()
+                            self._emit_status("waiting", info)
+                            time.sleep(1.2)
+                            continue
+                        usb_serial = info
+                    target_host = "127.0.0.1"
+                    conn_label = f"USB ({usb_serial})"
+                else:
+                    if not self.wifi_host:
+                        self._emit_status("waiting", "Enter your phone's Wi-Fi IP address")
+                        time.sleep(1.0)
+                        continue
+                    target_host = self.wifi_host
+                    if self.ctrl_sock is None and not is_port_open(target_host, CONTROL_PORT, timeout=0.8):
                         self._close_ctrl()
                         self._close_spool()
                         self._stop_ffmpeg()
-                        self._emit_status("waiting", info)
-                        time.sleep(1.2)
+                        self._emit_status("waiting", f"Waiting for {target_host}:{VIDEO_PORT}...")
+                        time.sleep(1.5)
                         continue
-                    usb_serial = info
-                target_host = "127.0.0.1"
-                conn_label = f"USB ({usb_serial})"
-            else:
-                if not self.wifi_host:
-                    self._emit_status("waiting", "Enter your phone's Wi-Fi IP address")
-                    time.sleep(1.0)
-                    continue
-                target_host = self.wifi_host
-                if self.ctrl_sock is None and not is_port_open(target_host, CONTROL_PORT, timeout=0.8):
-                    self._close_ctrl()
-                    self._close_spool()
+                    conn_label = f"Wi-Fi ({target_host})"
+
+                self._connect_control_reader(target_host)
+                self._connect_spool_reader(target_host)
+
+                cur_mode = self.phone_state.get("mode", "webcam")
+                is_4k_mode = cur_mode == "4k_studio"
+                is_astro_mode = cur_mode == "astro"
+                is_4k_rec = bool(self.phone_state.get("studioRecording", False))
+                is_astro_act = bool(self.phone_state.get("astroActive", False))
+
+                if is_astro_act:
                     self._stop_ffmpeg()
-                    self._emit_status("waiting", f"Waiting for {target_host}:{VIDEO_PORT}...")
-                    time.sleep(1.5)
+                    cap = self.phone_state.get("astroCaptured", 0)
+                    snt = self.phone_state.get("astroSent", 0)
+                    tgt = self.phone_state.get("astroTargetFrames", 0)
+                    rem_s = int(self.phone_state.get("astroRemainingSec", -1))
+                    temp_c = self.phone_state.get("astroTempC", 30.0)
+                    tgt_s = f"/{tgt}" if tgt > 0 else ""
+                    rem_txt = ""
+                    if self.phone_state.get("astroAutoStopMode") == "dawn":
+                        rem_txt = " • Till Dawn (Auto Sunrise)"
+                    elif rem_s >= 0:
+                        rh, rem_r = divmod(rem_s, 3600)
+                        rm, rs = divmod(rem_r, 60)
+                        rem_txt = f" • Left {rh:02d}:{rm:02d}:{rs:02d}"
+                    self._emit_status(
+                        "astro_rec",
+                        f"ASTRO CAPTURE • {conn_label} • Frame {cap}{tgt_s} (Sent {snt}){rem_txt} • {temp_c:.1f}°C • Phone 0 MB"
+                    )
+                    time.sleep(0.5)
                     continue
-                conn_label = f"Wi-Fi ({target_host})"
 
-            self._connect_control_reader(target_host)
-            self._connect_spool_reader(target_host)
+                if is_4k_rec:
+                    self._stop_ffmpeg()
+                    cap = self.phone_state.get("captured4k", 0)
+                    snt = self.phone_state.get("sent4k", 0)
+                    sw = self.phone_state.get("studioWidth", 3840)
+                    sh = self.phone_state.get("studioHeight", 2160)
+                    self._emit_status(
+                        "rec4k",
+                        f"REC 4K STUDIO ({sw}x{sh}) • {conn_label} • Captured {cap} / Cleaned {snt}"
+                    )
+                    time.sleep(0.5)
+                    continue
 
-            cur_mode = self.phone_state.get("mode", "webcam")
-            is_4k_mode = cur_mode == "4k_studio"
-            is_astro_mode = cur_mode == "astro"
-            is_4k_rec = bool(self.phone_state.get("studioRecording", False))
-            is_astro_act = bool(self.phone_state.get("astroActive", False))
+                if not self.phone_state.get("streaming", True):
+                    self._stop_ffmpeg()
+                    self.send_command("RESTART")
+                    self._emit_status("waiting", "Camera paused on phone (unlock or tap PocketCam on phone)...")
+                    time.sleep(1.2)
+                    continue
 
-            if is_astro_act:
-                self._stop_ffmpeg()
-                cap = self.phone_state.get("astroCaptured", 0)
-                snt = self.phone_state.get("astroSent", 0)
-                tgt = self.phone_state.get("astroTargetFrames", 0)
-                rem_s = int(self.phone_state.get("astroRemainingSec", -1))
-                temp_c = self.phone_state.get("astroTempC", 30.0)
-                tgt_s = f"/{tgt}" if tgt > 0 else ""
-                rem_txt = ""
-                if st.get("astroAutoStopMode") == "dawn":
-                    rem_txt = " • Till Dawn (Auto Sunrise)"
-                elif rem_s >= 0:
-                    rh, rem_r = divmod(rem_s, 3600)
-                    rm, rs = divmod(rem_r, 60)
-                    rem_txt = f" • Left {rh:02d}:{rm:02d}:{rs:02d}"
-                self._emit_status(
-                    "astro_rec",
-                    f"ASTRO CAPTURE • {conn_label} • Frame {cap}{tgt_s} (Sent {snt}){rem_txt} • {temp_c:.1f}°C • Phone 0 MB"
-                )
-                time.sleep(0.5)
-                continue
+                if self.ffmpeg_proc is None or self.ffmpeg_proc.poll() is not None:
+                    self._start_ffmpeg(target_host)
+                    self.send_command("KEYFRAME")
 
-            if is_4k_rec:
-                self._stop_ffmpeg()
-                cap = self.phone_state.get("captured4k", 0)
-                snt = self.phone_state.get("sent4k", 0)
-                sw = self.phone_state.get("studioWidth", 3840)
-                sh = self.phone_state.get("studioHeight", 2160)
-                self._emit_status(
-                    "rec4k",
-                    f"REC 4K STUDIO ({sw}x{sh}) • {conn_label} • Captured {cap} / Cleaned {snt}"
-                )
-                time.sleep(0.5)
-                continue
-
-            if not self.phone_state.get("streaming", True):
-                self._stop_ffmpeg()
-                self.send_command("RESTART")
-                self._emit_status("waiting", "Camera paused on phone (unlock or tap PocketCam on phone)...")
-                time.sleep(1.2)
-                continue
-
-            if self.ffmpeg_proc is None or self.ffmpeg_proc.poll() is not None:
-                self._start_ffmpeg(target_host)
-                self.send_command("KEYFRAME")
-
-            cam_txt = "Rear" if self.phone_state.get("facing") == "back" else "Front"
-            if is_astro_mode:
-                tier = self.phone_state.get("astroTier", 2)
-                rw = self.phone_state.get("rawWidth", 3840)
-                rh = self.phone_state.get("rawHeight", 2160)
-                npf = self.phone_state.get("npfRecSec", 6.0)
-                self._emit_status(
-                    "astro",
-                    f"ASTRO MODE (Tier {tier} {rw}x{rh} • NPF {npf:.1f}s) • {conn_label} • {cam_txt} Star Focus Active"
-                )
-            elif is_4k_mode:
-                sw = self.phone_state.get("studioWidth", 3840)
-                sh = self.phone_state.get("studioHeight", 2160)
-                self._emit_status(
-                    "mode4k",
-                    f"4K STUDIO MODE ({sw}x{sh} Ready) • {conn_label} • {cam_txt} Viewfinder Active"
-                )
-            else:
-                res_txt = f"{self.phone_state['width']}x{self.phone_state['height']}"
-                self._emit_status("live", f"LIVE WEBCAM • {conn_label} • {cam_txt} {res_txt} → {VIDEO_DEV}")
-            time.sleep(1.0)
+                cam_txt = "Rear" if self.phone_state.get("facing") == "back" else "Front"
+                if is_astro_mode:
+                    tier = self.phone_state.get("astroTier", 2)
+                    rw = self.phone_state.get("rawWidth", 3840)
+                    rh = self.phone_state.get("rawHeight", 2160)
+                    npf = self.phone_state.get("npfRecSec", 6.0)
+                    self._emit_status(
+                        "astro",
+                        f"ASTRO MODE (Tier {tier} {rw}x{rh} • NPF {npf:.1f}s) • {conn_label} • {cam_txt} Star Focus Active"
+                    )
+                elif is_4k_mode:
+                    sw = self.phone_state.get("studioWidth", 3840)
+                    sh = self.phone_state.get("studioHeight", 2160)
+                    self._emit_status(
+                        "mode4k",
+                        f"4K STUDIO MODE ({sw}x{sh} Ready) • {conn_label} • {cam_txt} Viewfinder Active"
+                    )
+                else:
+                    res_txt = f"{self.phone_state['width']}x{self.phone_state['height']}"
+                    self._emit_status("live", f"LIVE WEBCAM • {conn_label} • {cam_txt} {res_txt} → {VIDEO_DEV}")
+                time.sleep(1.0)
+            except Exception as e:
+                print(f"[supervisor] Recovered from error: {e}", flush=True)
+                traceback.print_exc()
+                time.sleep(1.5)
 
 
 def get_systemd_unit_path() -> Path:

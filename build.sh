@@ -115,9 +115,29 @@ fi
 "${BUILD_TOOLS}/apksigner" verify "${BIN_DIR}/PocketCam.apk"
 cp -f "${BIN_DIR}/PocketCam.apk" "${DIST_DIR}/PocketCam.apk"
 
-echo "[5/5] Compiling Linux C V4L2 Bridge (pocketcam_bridge)..."
+echo "[5/6] Compiling Linux C V4L2 Bridge (pocketcam_bridge)..."
 gcc -O2 -Wall -Wextra -o "${BIN_DIR}/pocketcam_bridge" "${ROOT_DIR}/linux/pocketcam_bridge.c"
 cp -f "${BIN_DIR}/pocketcam_bridge" "${DIST_DIR}/pocketcam_bridge"
 
+NVCC_BIN="$(command -v nvcc || ls /usr/local/cuda*/bin/nvcc 2>/dev/null | head -n 1 || true)"
+if [[ -n "${NVCC_BIN}" && -f "${ROOT_DIR}/linux/pocketcam_cuda.cu" ]]; then
+  echo "[6/6] Compiling NVIDIA CUDA Astro Kernels (libpocketcam_cuda.so)..."
+  CCBIN_FLAG=""
+  if command -v clang++ >/dev/null 2>&1; then
+    CCBIN_FLAG="-ccbin clang++"
+  fi
+  if "${NVCC_BIN}" -O3 ${CCBIN_FLAG} -allow-unsupported-compiler \
+       -gencode arch=compute_86,code=sm_86 \
+       -gencode arch=compute_86,code=compute_86 \
+       --shared -Xcompiler -fPIC \
+       -o "${BIN_DIR}/libpocketcam_cuda.so" "${ROOT_DIR}/linux/pocketcam_cuda.cu"; then
+    cp -f "${BIN_DIR}/libpocketcam_cuda.so" "${DIST_DIR}/libpocketcam_cuda.so"
+  else
+    echo "Warning: CUDA compilation failed; Python CPU/OpenCV fallback remains active."
+  fi
+else
+  echo "[6/6] nvcc not found — keeping prebuilt libpocketcam_cuda.so / CPU fallback."
+fi
+
 echo "Build complete:"
-ls -lh "${BIN_DIR}/PocketCam.apk" "${BIN_DIR}/pocketcam_bridge"
+ls -lh "${BIN_DIR}/PocketCam.apk" "${BIN_DIR}/pocketcam_bridge" "${BIN_DIR}/libpocketcam_cuda.so" 2>/dev/null || ls -lh "${BIN_DIR}/PocketCam.apk" "${BIN_DIR}/pocketcam_bridge"

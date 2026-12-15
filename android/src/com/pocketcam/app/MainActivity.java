@@ -676,7 +676,7 @@ public class MainActivity extends Activity implements CameraStreamerService.Stat
         dimOverlay.setBackgroundColor(Color.BLACK);
         dimOverlay.setVisibility(View.GONE);
         TextView dimHint = new TextView(this);
-        dimHint.setText("PocketCam Active (OLED Power Saver)\nTap anywhere to show preview");
+        dimHint.setText("PocketCam Active (OLED Power Saver)\nDO NOT press Power button (keeps Android from killing capture)\nTap anywhere to show preview");
         dimHint.setTextColor(Color.parseColor("#475569"));
         dimHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         dimHint.setGravity(Gravity.CENTER);

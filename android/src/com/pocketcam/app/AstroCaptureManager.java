@@ -110,8 +110,8 @@ public class AstroCaptureManager {
         public boolean autoMode = true;
         public boolean initialPresetApplied = false;
         public String subMode = "overnight"; // "overnight" | "photo" | "timelapse"
-        public int iso = 1200;
-        public int exposureMs = 8000;
+        public int iso = 1600;
+        public int exposureMs = 4000;
         public float focusDist = 0.0f; // 0.0f = optical infinity
         public int targetFrames = 150;
         public int burstSize = 2;
@@ -127,10 +127,9 @@ public class AstroCaptureManager {
         public int darkCount = 10;
 
         public void applyAutoPreset(AstroCapabilities caps) {
-            int rawIso = (caps.tier == 1) ? 1200 : 1600;
-            iso = Math.max(caps.isoMin, Math.min(caps.isoMax, rawIso));
-            double npfVal = caps.npfRecSec > 0.1f ? caps.npfRecSec : 8.0;
-            double targetSec = Math.min(8.0, Math.max(2.0, Math.round(npfVal * 0.67 * 2.0) / 2.0));
+            iso = Math.max(caps.isoMin, Math.min(caps.isoMax, 1600));
+            double npfVal = caps.npfRecSec > 0.1f ? caps.npfRecSec : 4.0;
+            double targetSec = Math.min(6.0, Math.max(2.0, Math.round(npfVal * 2.0) / 2.0));
             exposureMs = (int) Math.round(targetSec * 1000.0);
             focusDist = 0.0f;
             burstSize = 2;
@@ -297,6 +296,14 @@ public class AstroCaptureManager {
     private final AtomicInteger frameSequenceCounter = new AtomicInteger(0);
     private final AtomicInteger inFlightFrames = new AtomicInteger(0);
     private volatile boolean drainingSession = false;
+    private final Runnable captureWatchdogRunnable = () -> {
+        if (active && !stopRequested) {
+            Log.w(TAG, "Capture watchdog timed out waiting for Camera2 callback — recovering next frame");
+            int cur = inFlightFrames.decrementAndGet();
+            if (cur < 0) inFlightFrames.set(0);
+            scheduleNextCapture(500);
+        }
+    };
 
     public AstroCaptureManager(Context ctx, StudioSpoolManager spool, Callback cb) {
         this.context = ctx;
@@ -490,10 +497,13 @@ public class AstroCaptureManager {
             c.pixelPitchUm = (phys.getWidth() * 1000.0f) / pxArr.getWidth();
         }
 
-        // NPF rule: t_NPF = (35 * N + 30 * p_um) / f_mm (using 35mm-eq or native scaled conservatively)
-        double npfRaw = (35.0 * c.aperture + 30.0 * c.pixelPitchUm) / Math.max(1.5, c.focalLengthMm);
-        double maxAllow = Math.min(12.0, c.effectiveMaxExpNs() / 1_000_000_000.0);
-        double clampedNpf = Math.max(0.5, Math.min(maxAllow, npfRaw));
+        // NPF rule using 35mm-equivalent focal length so smartphone wide lenses avoid star trailing
+        double eqFocal = (phys != null && phys.getWidth() > 0.5f)
+                ? (c.focalLengthMm * 36.0 / phys.getWidth())
+                : (c.focalLengthMm * 6.0);
+        double npfRaw = (35.0 * c.aperture + 30.0 * c.pixelPitchUm) / Math.max(12.0, eqFocal);
+        double maxAllow = Math.min(10.0, c.effectiveMaxExpNs() / 1_000_000_000.0);
+        double clampedNpf = Math.max(1.0, Math.min(maxAllow, npfRaw));
         c.npfRecSec = (float) (Math.round(clampedNpf * 2.0) / 2.0);
         return c;
     }
@@ -673,6 +683,7 @@ public class AstroCaptureManager {
         drainingSession = true;
         if (cameraHandler != null) {
             cameraHandler.removeCallbacks(deadlineStopRunnable);
+            cameraHandler.removeCallbacks(captureWatchdogRunnable);
         }
         if (byUser && activeSession != null) {
             try {
@@ -770,9 +781,16 @@ public class AstroCaptureManager {
 
             final int thisBurstGrp = currentBurstGroup;
             inFlightFrames.incrementAndGet();
+            if (cameraHandler != null) {
+                cameraHandler.removeCallbacks(captureWatchdogRunnable);
+                cameraHandler.postDelayed(captureWatchdogRunnable, (clampedExpNsForSession / 1_000_000L) + 25_000L);
+            }
             activeSession.capture(b.build(), new CameraCaptureSession.CaptureCallback() {
                 @Override
                 public void onCaptureCompleted(CameraCaptureSession session, CaptureRequest request, TotalCaptureResult result) {
+                    if (cameraHandler != null) {
+                        cameraHandler.removeCallbacks(captureWatchdogRunnable);
+                    }
                     if (stopRequested && !drainingSession) {
                         inFlightFrames.decrementAndGet();
                         return;
@@ -836,6 +854,9 @@ public class AstroCaptureManager {
 
                 @Override
                 public void onCaptureFailed(CameraCaptureSession session, CaptureRequest request, CaptureFailure failure) {
+                    if (cameraHandler != null) {
+                        cameraHandler.removeCallbacks(captureWatchdogRunnable);
+                    }
                     inFlightFrames.decrementAndGet();
                     Log.w(TAG, "Astro capture failed reason=" + failure.getReason());
                     if (clampedExpNsForSession > caps.expMaxNs) {
@@ -849,6 +870,7 @@ public class AstroCaptureManager {
             }, cameraHandler);
 
         } catch (IllegalArgumentException iae) {
+            if (cameraHandler != null) cameraHandler.removeCallbacks(captureWatchdogRunnable);
             inFlightFrames.decrementAndGet();
             if (clampedExpNsForSession > caps.expMaxNs) {
                 Log.w(TAG, "HAL rejected vendor long exposure, clamping to " + caps.expMaxNs, iae);
@@ -859,6 +881,7 @@ public class AstroCaptureManager {
                 stopCapture(false);
             }
         } catch (CameraAccessException e) {
+            if (cameraHandler != null) cameraHandler.removeCallbacks(captureWatchdogRunnable);
             inFlightFrames.decrementAndGet();
             Log.e(TAG, "Astro capture exception", e);
             stopCapture(false);
