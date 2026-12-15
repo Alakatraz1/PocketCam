@@ -73,6 +73,7 @@ CFA_PHASE_OFFSETS = {
 }
 
 CFA_TO_CODE = {"RGGB": 0, "GRBG": 1, "GBRG": 2, "BGGR": 3}
+_MASK_UNSET = object()
 
 
 class CudaAstroEngine:
@@ -660,9 +661,12 @@ def compute_static_foreground_mask(
     grad = np.hypot(gx, gy)
 
     fg4 = (med_4x > s_med + max(4.5 * s_mad, 0.045)) | (grad > max(8.0 * s_mad, 0.03))
+    if s_med > 0.015:
+        # Mask dark silhouettes (trees, hills, walls, buildings) against glowing city night sky
+        fg4 |= (med_4x < s_med - max(4.5 * s_mad, 0.015))
     fg4 = cv2.dilate(fg4.astype(np.uint8), np.ones((17, 17), dtype=np.uint8)) > 0
 
-    # Sweep top/bottom horizontal obstructions cleanly (roof beams, balcony ledges)
+    # Sweep top/bottom horizontal and left/right vertical obstructions cleanly
     row_frac = np.mean(fg4, axis=1)
     top_band = np.nonzero(row_frac[: h4 // 3] > 0.35)[0]
     if len(top_band) > 0:
@@ -671,6 +675,15 @@ def compute_static_foreground_mask(
     bot_band = np.nonzero(row_frac[bot_offset:] > 0.35)[0]
     if len(bot_band) > 0:
         fg4[max(0, bot_offset + int(bot_band.min()) - 10) :, :] = True
+
+    col_frac = np.mean(fg4, axis=0)
+    left_band = np.nonzero(col_frac[: w4 // 4] > 0.45)[0]
+    if len(left_band) > 0:
+        fg4[:, : min(w4, int(left_band.max()) + 10)] = True
+    right_offset = (3 * w4) // 4
+    right_band = np.nonzero(col_frac[right_offset:] > 0.45)[0]
+    if len(right_band) > 0:
+        fg4[:, max(0, right_offset + int(right_band.min()) - 10) :] = True
 
     if float(np.mean(fg4)) < 0.015:
         return None
@@ -1549,6 +1562,7 @@ def run_deep_sky_photo(
     session_id: str,
     mode: str = "photo",
     psf_sharpen: bool = True,
+    sky_mask: Any = _MASK_UNSET,
 ) -> dict[str, Any]:
     """Execute full scientific Deep-Sky stacking pipeline on selected light frames."""
     t_start = time.time()
@@ -1561,7 +1575,8 @@ def run_deep_sky_photo(
     cuda_engine = get_cuda_engine()
     emit_progress(5, f"Building calibration master dark ({len(dark_paths)} dark frames)...")
     master_dark = build_or_load_master_dark(dark_paths, session_meta, out_dir, tier)
-    sky_mask = compute_static_foreground_mask(light_paths, session_meta, master_dark, cuda_engine=cuda_engine)
+    if sky_mask is _MASK_UNSET:
+        sky_mask = compute_static_foreground_mask(light_paths, session_meta, master_dark, cuda_engine=cuda_engine)
 
     n_total = len(light_paths)
     max_workers = min(6, os.cpu_count() or 4)
@@ -1794,12 +1809,14 @@ def run_timelapse_and_trails(
     out_dir: Path,
     session_id: str,
     star_trails: bool = True,
+    sky_mask: Any = _MASK_UNSET,
+    write_video: bool = True,
 ) -> dict[str, Any]:
     """
-    City-Clean 4K Night-Sky Timelapse & optional cumulative Star-Trails generator.
-    Groups mini-bursts cleanly, performs linear 2D city glow extraction with
-    Savitzky-Golay temporal smoothing (eliminates brightness flicker), and encodes
-    via h264_nvenc / h264_vaapi / libx264.
+    City-Clean 4K Night-Sky Timelapse & cumulative Star-Trails generator.
+    Groups mini-bursts cleanly, excludes static foreground obstructions when present,
+    performs linear 2D city glow extraction with temporal EMA smoothing, rejects sudden
+    glare surges from Star-Trails, and encodes via h264_nvenc / h264_vaapi / libx264.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     tier = int(session_meta.get("tier", 1))
@@ -1807,6 +1824,8 @@ def run_timelapse_and_trails(
     if cuda_engine is not None:
         cuda_engine.reset_trails()
     master_dark = build_or_load_master_dark(dark_paths, session_meta, out_dir, tier)
+    if sky_mask is _MASK_UNSET:
+        sky_mask = compute_static_foreground_mask(light_paths, session_meta, master_dark, cuda_engine=cuda_engine)
 
     # Group frames by burstGroup (or sequential burstSize chunks)
     burst_size = max(1, int(session_meta.get("burstSize", 1)))
@@ -1852,9 +1871,13 @@ def run_timelapse_and_trails(
         _, _, grid_vals = fit_city_background_grid(tl_lin)
         return tl_lin, grid_vals, last_fm
 
-    # Fast calibration pass on <= 16 sampled bursts to lock stable stretch gain & dimensions (0 GB temp disk!)
+    sky_mask_4x = sky_mask[::4, ::4] if (sky_mask is not None) else None
+    sky_mask_8x = sky_mask[::8, ::8] if (sky_mask is not None) else None
+
+    # Fast calibration pass on <= 16 sampled bursts to lock stable stretch gain & glare baseline
     sample_indices = sorted(set(np.linspace(0, n_tl - 1, min(16, n_tl), dtype=int).tolist()))
     sky_sigs = []
+    sky_meds = []
     src_h, src_w = 0, 0
     ref_meta = load_frame_meta(light_paths[0], session_meta)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -1862,9 +1885,15 @@ def run_timelapse_and_trails(
             src_h, src_w, _ = tl_lin.shape
             ref_meta = fm
             Y = 0.2126 * tl_lin[:, :, 0] + 0.7152 * tl_lin[:, :, 1] + 0.0722 * tl_lin[:, :, 2]
-            med = float(np.median(Y[::4, ::4]))
-            sig = max(1e-6, float(1.4826 * np.median(np.abs(Y[::4, ::4] - med))))
+            y_4 = Y[::4, ::4]
+            y_vals = y_4[sky_mask_4x] if (sky_mask_4x is not None and sky_mask_4x.shape == y_4.shape and np.any(sky_mask_4x)) else y_4.ravel()
+            med = float(np.median(y_vals))
+            sig = max(1e-6, float(1.4826 * np.median(np.abs(y_vals - med))))
+            sky_meds.append(med)
             sky_sigs.append(sig)
+
+    med_night_bg = float(np.median(sky_meds)) if sky_meds else 0.02
+    mad_night_bg = max(1e-5, float(1.4826 * np.median(np.abs(np.asarray(sky_meds) - med_night_bg)))) if len(sky_meds) >= 2 else 0.01
 
     out_w = 3840 if src_w >= src_h else 2160
     out_h = int(round((out_w * src_h / src_w) / 2.0) * 2)
@@ -1874,26 +1903,27 @@ def run_timelapse_and_trails(
     cal_temp_dir.mkdir(parents=True, exist_ok=True)
     out_mp4 = out_dir / f"PocketCam_AstroTimelapse_{session_id}.mp4"
     tmp_mp4 = cal_temp_dir / "render.mp4"
-    encoder = select_hw_encoder()
+    encoder = select_hw_encoder() if write_video else "none"
 
-    ff_cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "rawvideo", "-pix_fmt", "rgb24",
-        "-s", f"{out_w}x{out_h}", "-r", "24", "-i", "pipe:0",
-    ]
-    if encoder == "h264_nvenc":
-        ff_cmd += ["-c:v", "h264_nvenc", "-preset", "p6", "-tune", "hq", "-rc", "vbr", "-cq", "17", "-b:v", "0", "-pix_fmt", "yuv420p"]
-    elif encoder == "h264_vaapi":
-        ff_cmd += ["-vaapi_device", "/dev/dri/renderD128", "-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "18"]
-    else:
-        ff_cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p"]
-    ff_cmd += ["-movflags", "+faststart", str(tmp_mp4)]
+    proc = None
+    if write_video:
+        ff_cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{out_w}x{out_h}", "-r", "24", "-i", "pipe:0",
+        ]
+        if encoder == "h264_nvenc":
+            ff_cmd += ["-c:v", "h264_nvenc", "-preset", "p6", "-tune", "hq", "-rc", "vbr", "-cq", "17", "-b:v", "0", "-pix_fmt", "yuv420p"]
+        elif encoder == "h264_vaapi":
+            ff_cmd += ["-vaapi_device", "/dev/dri/renderD128", "-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "18"]
+        else:
+            ff_cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p"]
+        ff_cmd += ["-movflags", "+faststart", str(tmp_mp4)]
+        proc = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
-    proc = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     trails_accum = None
-
     med_sig = max(1e-5, float(np.median(sky_sigs))) if sky_sigs else 0.008
-    stable_beta = float(np.clip(4.5 / max(med_sig * 65.0, 0.005), 6.0, 180.0))
+    stable_beta = float(np.clip(4.5 / max(med_sig * 65.0, 0.005), 6.0, 140.0))
     ng3, ccm9 = _extract_color_matrices(ref_meta)
     ng_vec = np.asarray(ng3, dtype=np.float32).reshape((1, 1, 3))
 
@@ -1909,9 +1939,22 @@ def run_timelapse_and_trails(
         ],
         dtype=np.float32,
     )
+    sky_cell_flat = np.ones((grid_ny * grid_nx,), dtype=bool)
+    if sky_mask is not None and sky_mask.shape == (src_h, src_w):
+        idx_c = 0
+        for gy in range(grid_ny):
+            y0, y1 = ys_edges[gy], ys_edges[gy + 1]
+            for gx in range(grid_nx):
+                x0, x1 = xs_edges[gx], xs_edges[gx + 1]
+                sky_cell_flat[idx_c] = float(np.mean(sky_mask[y0:y1:2, x0:x1:2])) >= 0.50
+                idx_c += 1
+        if int(np.sum(sky_cell_flat)) < 16:
+            sky_cell_flat[:] = True
+
     ema_grid: Optional[np.ndarray] = None
     batch_size = 12
     global_idx = 0
+    action_word = "timelapse" if write_video else "Star-Trails"
 
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -1922,23 +1965,30 @@ def run_timelapse_and_trails(
                     pct = 15 + int(80.0 * global_idx / max(1, n_tl))
                     emit_progress(
                         pct,
-                        f"Rendering city-clean 4K timelapse frame {global_idx}/{n_tl} ({'CUDA GPU' if cuda_engine else 'CPU'})...",
+                        f"Rendering {action_word} frame {global_idx}/{n_tl} ({'CUDA GPU' if cuda_engine else 'CPU'})...",
                     )
 
                     ema_grid = grid_vals if ema_grid is None else (0.75 * ema_grid + 0.25 * grid_vals)
                     vals_flat = ema_grid.reshape(-1, 3)
                     lum = 0.2126 * vals_flat[:, 0] + 0.7152 * vals_flat[:, 1] + 0.0722 * vals_flat[:, 2]
-                    l_med = float(np.median(lum))
-                    l_mad = max(1e-6, float(1.4826 * np.median(np.abs(lum - l_med))))
-                    keep = lum <= l_med + 3.0 * l_mad
-                    if int(np.sum(keep)) >= max(16, (grid_nx * grid_ny) // 3):
+                    sky_lums = lum[sky_cell_flat]
+                    l_med = float(np.median(sky_lums))
+                    l_mad = max(1e-6, float(1.4826 * np.median(np.abs(sky_lums - l_med))))
+                    keep = (lum <= l_med + 3.0 * l_mad) & sky_cell_flat
+                    if int(np.sum(keep)) >= max(16, int(np.sum(sky_cell_flat)) // 3):
                         pts_use = pts_full[keep]
                         vals_use = vals_flat[keep]
                     else:
-                        pts_use = pts_full
-                        vals_use = vals_flat
+                        pts_use = pts_full[sky_cell_flat]
+                        vals_use = vals_flat[sky_cell_flat]
 
                     bg_coarse = evaluate_tps_coarse(pts_use, vals_use, src_h, src_w)
+
+                    Y_cur = 0.2126 * tl_lin[::4, ::4, 0] + 0.7152 * tl_lin[::4, ::4, 1] + 0.0722 * tl_lin[::4, ::4, 2]
+                    y_cur_vals = Y_cur[sky_mask_4x] if (sky_mask_4x is not None and sky_mask_4x.shape == Y_cur.shape and np.any(sky_mask_4x)) else Y_cur.ravel()
+                    cur_bg = float(np.median(y_cur_vals))
+                    use_trails_frame = bool(star_trails and (cur_bg <= med_night_bg + max(3.5 * mad_night_bg, 0.03)))
+
                     if cuda_engine is not None:
                         sub_lin = tl_lin[::4, ::4, :]
                         sh_s, sw_s, _ = sub_lin.shape
@@ -1946,46 +1996,58 @@ def run_timelapse_and_trails(
                         sub_cal = np.maximum(sub_lin - sub_bg + 0.0015, 0.0) * ng_vec
                         if ccm9 is not None:
                             sub_cal = np.maximum(sub_cal @ ccm9.T, 0.0)
-                        sky3_arr = np.median(sub_cal[::2, ::2, :], axis=(0, 1))
+                        s_cal2 = sub_cal[::2, ::2, :]
+                        has_m8 = sky_mask_8x is not None and sky_mask_8x.shape == s_cal2.shape[:2] and np.any(sky_mask_8x)
+                        sky3_arr = np.median(s_cal2[sky_mask_8x], axis=0) if has_m8 else np.median(s_cal2, axis=(0, 1))
                         sky3 = (float(sky3_arr[0]), float(sky3_arr[1]), float(sky3_arr[2]))
                         sub_cal = np.maximum(sub_cal - sky3_arr.reshape(1, 1, 3) + 0.0015, 0.0)
-                        Y_sub = 0.2126 * sub_cal[::2, ::2, 0] + 0.7152 * sub_cal[::2, ::2, 1] + 0.0722 * sub_cal[::2, ::2, 2]
-                        y_med = float(np.median(Y_sub))
-                        y_sig = max(1e-6, float(1.4826 * np.median(np.abs(Y_sub - y_med))))
+                        s_cal3 = sub_cal[::2, ::2, :]
+                        Y_sub = 0.2126 * s_cal3[:, :, 0] + 0.7152 * s_cal3[:, :, 1] + 0.0722 * s_cal3[:, :, 2]
+                        y_sub_vals = Y_sub[sky_mask_8x] if has_m8 else Y_sub.ravel()
+                        y_med = float(np.median(y_sub_vals))
+                        y_sig = max(1e-6, float(1.4826 * np.median(np.abs(y_sub_vals - y_med))))
                         u8_4k = cuda_engine.postprocess_timelapse(
                             tl_lin, bg_coarse, out_h, out_w, ng3, ccm9, sky3,
-                            1.0, 1.0, y_med, y_sig, 0.0005, stable_beta, 0.65, star_trails,
+                            1.0, 1.0, y_med, y_sig, 0.0010, stable_beta, 0.65, use_trails_frame,
                         )
                         if u8_4k is not None:
-                            proc.stdin.write(u8_4k.tobytes())
+                            if proc is not None and proc.stdin is not None:
+                                proc.stdin.write(u8_4k.tobytes())
                             continue
 
                     bg_model = cv2.resize(bg_coarse, (src_w, src_h), interpolation=cv2.INTER_CUBIC).astype(np.float32)
                     clean_lin = np.maximum(tl_lin - bg_model + 0.0015, 0.0).astype(np.float32)
-                    cal_lin = photometric_color_calibration(clean_lin, ref_meta)
+                    cal_lin = photometric_color_calibration(clean_lin, ref_meta, sky_mask=sky_mask)
 
-                    srgb, _ = lupton_asinh_stretch(cal_lin, black_point=0.0005, beta=stable_beta, white_point=0.65)
+                    srgb, _ = lupton_asinh_stretch(cal_lin, black_point=0.0010, beta=stable_beta, white_point=0.65, sky_mask=sky_mask)
                     srgb_dn = lab_chroma_denoise(srgb)
                     u8_full = np.clip(np.round(srgb_dn * 255.0), 0, 255).astype(np.uint8)
 
-                    if star_trails:
+                    if use_trails_frame:
                         trails_accum = u8_full.copy() if trails_accum is None else np.maximum(trails_accum, u8_full)
 
-                    u8_4k = cv2.resize(u8_full, (out_w, out_h), interpolation=cv2.INTER_AREA)
-                    proc.stdin.write(u8_4k.tobytes())
+                    if proc is not None and proc.stdin is not None:
+                        u8_4k = cv2.resize(u8_full, (out_w, out_h), interpolation=cv2.INTER_AREA)
+                        proc.stdin.write(u8_4k.tobytes())
     finally:
-        if proc.stdin:
-            proc.stdin.close()
-            proc.stdin = None
-        _, stderr_bytes = proc.communicate()
+        if proc is not None:
+            if proc.stdin:
+                proc.stdin.close()
+                proc.stdin = None
+            _, stderr_bytes = proc.communicate()
+        else:
+            stderr_bytes = b""
 
-    if proc.returncode != 0 or not tmp_mp4.exists():
-        err_msg = stderr_bytes.decode("utf-8", errors="ignore").strip()
-        shutil.rmtree(cal_temp_dir, ignore_errors=True)
-        raise RuntimeError(f"Timelapse FFmpeg encode failed: {err_msg}")
-
-    shutil.move(str(tmp_mp4), str(out_mp4))
-    res_info: dict[str, Any] = {"timelapseMp4": str(out_mp4), "timelapseFrames": n_tl, "encoder": encoder}
+    res_info: dict[str, Any] = {}
+    if write_video:
+        if proc is None or proc.returncode != 0 or not tmp_mp4.exists():
+            err_msg = stderr_bytes.decode("utf-8", errors="ignore").strip()
+            shutil.rmtree(cal_temp_dir, ignore_errors=True)
+            raise RuntimeError(f"Timelapse FFmpeg encode failed: {err_msg}")
+        shutil.move(str(tmp_mp4), str(out_mp4))
+        res_info["timelapseMp4"] = str(out_mp4)
+        res_info["timelapseFrames"] = n_tl
+        res_info["encoder"] = encoder
 
     if star_trails:
         if trails_accum is None and cuda_engine is not None:
@@ -2067,25 +2129,59 @@ def process_session(
             lib_path = get_dark_library_path(out_dir, session_meta, md.shape)
             summary["outputs"]["masterDark"] = str(lib_path)
             emit_progress(100, f"Saved Master Dark ({len(dark_paths)} frames) -> {lib_path.name}")
-        elif mode == "photo":
-            rep = run_deep_sky_photo(light_paths, dark_paths, session_meta, out_dir, work_dir, session_id, mode="photo", psf_sharpen=psf_sharpen)
-            summary.update(rep)
-            emit_progress(100, f"Astro Photo ready: {Path(rep['outputs']['jpg']).name}")
-        elif mode == "overnight_photo":
-            rep = run_deep_sky_photo(light_paths, dark_paths, session_meta, out_dir, work_dir, session_id, mode="overnight", psf_sharpen=psf_sharpen)
-            summary.update(rep)
-            emit_progress(100, f"Overnight Photo ready: {Path(rep['outputs']['jpg']).name}")
-        elif mode == "timelapse":
-            tl = run_timelapse_and_trails(light_paths, dark_paths, session_meta, out_dir, session_id, star_trails=star_trails)
-            summary["outputs"].update(tl)
-            emit_progress(100, f"Astro Timelapse ready: {Path(tl['timelapseMp4']).name}")
         else:
-            # Overnight Dual Mode: Best clear sky window -> Master Photo, Full night -> 4K Timelapse + Star-Trails
-            rep = run_deep_sky_photo(light_paths, dark_paths, session_meta, out_dir, work_dir, session_id, mode="overnight", psf_sharpen=psf_sharpen)
-            summary.update(rep)
-            tl = run_timelapse_and_trails(light_paths, dark_paths, session_meta, out_dir, session_id, star_trails=star_trails)
-            summary["outputs"].update(tl)
-            emit_progress(100, f"Overnight Photo & 4K Timelapse ready in {out_dir}")
+            tier = int(session_meta.get("tier", 1))
+            cuda_engine = get_cuda_engine()
+            master_dark_pre = build_or_load_master_dark(dark_paths, session_meta, out_dir, tier)
+            shared_sky_mask = compute_static_foreground_mask(light_paths, session_meta, master_dark_pre, cuda_engine=cuda_engine)
+
+            if mode == "photo":
+                rep = run_deep_sky_photo(
+                    light_paths, dark_paths, session_meta, out_dir, work_dir, session_id,
+                    mode="photo", psf_sharpen=psf_sharpen, sky_mask=shared_sky_mask,
+                )
+                summary.update(rep)
+                if star_trails and len(light_paths) >= 4:
+                    tl_tr = run_timelapse_and_trails(
+                        light_paths, dark_paths, session_meta, out_dir, session_id,
+                        star_trails=True, sky_mask=shared_sky_mask, write_video=False,
+                    )
+                    summary["outputs"].update(tl_tr)
+                    rep_path_str = summary.get("outputs", {}).get("report")
+                    if rep_path_str and Path(rep_path_str).exists():
+                        Path(rep_path_str).write_text(json.dumps(summary, indent=2), encoding="utf-8")
+                emit_progress(100, f"Astro Photo & Star-Trails ready in {out_dir}")
+            elif mode == "overnight_photo":
+                rep = run_deep_sky_photo(
+                    light_paths, dark_paths, session_meta, out_dir, work_dir, session_id,
+                    mode="overnight", psf_sharpen=psf_sharpen, sky_mask=shared_sky_mask,
+                )
+                summary.update(rep)
+                emit_progress(100, f"Overnight Photo ready: {Path(rep['outputs']['jpg']).name}")
+            elif mode == "timelapse":
+                tl = run_timelapse_and_trails(
+                    light_paths, dark_paths, session_meta, out_dir, session_id,
+                    star_trails=star_trails, sky_mask=shared_sky_mask, write_video=True,
+                )
+                summary["outputs"].update(tl)
+                emit_progress(100, f"Astro Timelapse & Star-Trails ready: {Path(tl['timelapseMp4']).name}")
+            else:
+                # Overnight Triple Mode: Best clear window -> Photo, Full night -> 4K Timelapse + Star-Trails
+                rep = run_deep_sky_photo(
+                    light_paths, dark_paths, session_meta, out_dir, work_dir, session_id,
+                    mode="overnight", psf_sharpen=psf_sharpen, sky_mask=shared_sky_mask,
+                )
+                summary.update(rep)
+                tl = run_timelapse_and_trails(
+                    light_paths, dark_paths, session_meta, out_dir, session_id,
+                    star_trails=True if star_trails is None else star_trails,
+                    sky_mask=shared_sky_mask, write_video=True,
+                )
+                summary["outputs"].update(tl)
+                rep_path_str = summary.get("outputs", {}).get("report")
+                if rep_path_str and Path(rep_path_str).exists():
+                    Path(rep_path_str).write_text(json.dumps(summary, indent=2), encoding="utf-8")
+                emit_progress(100, f"Overnight Photo, 4K Timelapse & Star-Trails ready in {out_dir}")
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 

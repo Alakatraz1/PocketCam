@@ -269,6 +269,9 @@ class StreamController:
             "message": f"Ready — Astro outputs save to {ASTRO_DIR}",
             "received_frames": 0,
             "last_output": "",
+            "last_photo": "",
+            "last_video": "",
+            "last_trails": "",
         }
 
         self._active_vf_sig = None
@@ -348,7 +351,17 @@ class StreamController:
         if self.on_studio_event_cb:
             self.on_studio_event_cb(dict(self.studio_status))
 
-    def _emit_astro_event(self, phase: str, message: str, pct: int = None, received_frames: int = None, last_output: str = None):
+    def _emit_astro_event(
+        self,
+        phase: str,
+        message: str,
+        pct: int = None,
+        received_frames: int = None,
+        last_output: str = None,
+        last_photo: str = None,
+        last_video: str = None,
+        last_trails: str = None,
+    ):
         self.astro_status["phase"] = phase
         self.astro_status["message"] = message
         if pct is not None:
@@ -357,6 +370,12 @@ class StreamController:
             self.astro_status["received_frames"] = received_frames
         if last_output is not None:
             self.astro_status["last_output"] = last_output
+        if last_photo is not None:
+            self.astro_status["last_photo"] = last_photo
+        if last_video is not None:
+            self.astro_status["last_video"] = last_video
+        if last_trails is not None:
+            self.astro_status["last_trails"] = last_trails
         if self.on_astro_event_cb:
             self.on_astro_event_cb(dict(self.astro_status))
 
@@ -821,6 +840,9 @@ class StreamController:
                 start_new_session=True,
             )
             last_out_path = ""
+            last_photo_path = ""
+            last_video_path = ""
+            last_trails_path = ""
             if proc.stdout:
                 for line in proc.stdout:
                     s = line.strip()
@@ -833,7 +855,10 @@ class StreamController:
                         try:
                             res_obj = json.loads(s)
                             outs = res_obj.get("outputs", {})
-                            last_out_path = outs.get("jpg") or outs.get("timelapseMp4") or outs.get("masterDark") or ""
+                            last_photo_path = outs.get("jpg", "") or ""
+                            last_video_path = outs.get("timelapseMp4", "") or ""
+                            last_trails_path = outs.get("starTrailsJpg", "") or ""
+                            last_out_path = last_photo_path or last_video_path or last_trails_path or outs.get("masterDark") or ""
                         except Exception:
                             pass
             _, stderr_txt = proc.communicate()
@@ -842,8 +867,27 @@ class StreamController:
                 self._emit_astro_event("error", f"Astro error: {err}", pct=0)
                 return
 
-            done_msg = f"Astro complete! Saved to {Path(last_out_path).name if last_out_path else ASTRO_DIR}"
-            self._emit_astro_event("done", done_msg, pct=100, received_frames=frame_count, last_output=last_out_path)
+            parts_ready = []
+            if last_photo_path:
+                parts_ready.append("Photo")
+            if last_video_path:
+                parts_ready.append("4K Timelapse")
+            if last_trails_path:
+                parts_ready.append("Star-Trails")
+            if parts_ready:
+                done_msg = f"Astro complete! {' + '.join(parts_ready)} ready in {ASTRO_DIR.name}/"
+            else:
+                done_msg = f"Astro complete! Saved to {Path(last_out_path).name if last_out_path else ASTRO_DIR}"
+            self._emit_astro_event(
+                "done",
+                done_msg,
+                pct=100,
+                received_frames=frame_count,
+                last_output=last_out_path,
+                last_photo=last_photo_path or None,
+                last_video=last_video_path or None,
+                last_trails=last_trails_path or None,
+            )
             if shutil.which("notify-send"):
                 try:
                     subprocess.Popen(
@@ -1381,9 +1425,9 @@ def run_gui():
     a_row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     a_row1.pack_start(Gtk.Label(label="Mode:"), False, False, 0)
     combo_astro_mode = Gtk.ComboBoxText()
-    combo_astro_mode.append("overnight", "Overnight Dual (Best Sky Photo + 4K Timelapse)")
-    combo_astro_mode.append("photo", "Deep-Sky Astro Photo (Stacked Master)")
-    combo_astro_mode.append("timelapse", "City-Clean 4K Night Timelapse")
+    combo_astro_mode.append("overnight", "Overnight Triple (Deep-Sky Photo + 4K Timelapse + Star-Trails)")
+    combo_astro_mode.append("photo", "Deep-Sky Astro Photo + Star-Trails")
+    combo_astro_mode.append("timelapse", "City-Clean 4K Night Timelapse + Star-Trails")
     combo_astro_mode.set_active_id("overnight")
     a_row1.pack_start(combo_astro_mode, True, True, 0)
     astro_box.pack_start(a_row1, False, False, 0)
@@ -1500,14 +1544,34 @@ def run_gui():
     btn_astro_darks = Gtk.Button(label="Capture 10 Darks")
     btn_astro_start = Gtk.Button(label="★ Start Auto Astro (Guided)")
     btn_astro_start.get_style_context().add_class("astro-btn")
-    btn_astro_folder = Gtk.Button(label="Open Folder")
-    btn_astro_view = Gtk.Button(label="View Latest")
-    btn_astro_view.set_sensitive(False)
     a_btns.pack_start(btn_astro_darks, False, False, 0)
     a_btns.pack_start(btn_astro_start, True, True, 0)
-    a_btns.pack_start(btn_astro_folder, False, False, 0)
-    a_btns.pack_start(btn_astro_view, False, False, 0)
     astro_box.pack_start(a_btns, False, False, 0)
+
+    a_out_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    btn_astro_photo = Gtk.Button(label="★ Photo")
+    btn_astro_video = Gtk.Button(label="▶ 4K Video")
+    btn_astro_trails = Gtk.Button(label="☄ Star-Trails")
+    btn_astro_folder = Gtk.Button(label="Open Folder")
+
+    def _latest_match(pattern: str) -> str:
+        if not ASTRO_DIR.exists():
+            return ""
+        matches = sorted(ASTRO_DIR.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
+        return str(matches[0]) if matches else ""
+
+    ctrl.astro_status["last_photo"] = _latest_match("PocketCam_Astro_*_final.jpg")
+    ctrl.astro_status["last_video"] = _latest_match("PocketCam_AstroTimelapse_*.mp4")
+    ctrl.astro_status["last_trails"] = _latest_match("PocketCam_StarTrails_*.jpg")
+    btn_astro_photo.set_sensitive(bool(ctrl.astro_status["last_photo"]))
+    btn_astro_video.set_sensitive(bool(ctrl.astro_status["last_video"]))
+    btn_astro_trails.set_sensitive(bool(ctrl.astro_status["last_trails"]))
+
+    a_out_btns.pack_start(btn_astro_photo, True, True, 0)
+    a_out_btns.pack_start(btn_astro_video, True, True, 0)
+    a_out_btns.pack_start(btn_astro_trails, True, True, 0)
+    a_out_btns.pack_start(btn_astro_folder, False, False, 0)
+    astro_box.pack_start(a_out_btns, False, False, 0)
 
     vbox.pack_start(astro_box, False, False, 0)
 
@@ -1758,12 +1822,14 @@ def run_gui():
         lambda _b: subprocess.Popen(["xdg-open", str(ASTRO_DIR)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
     )
 
-    def on_astro_view(_b):
-        outp = ctrl.astro_status.get("last_output", "")
+    def _open_astro_path(key: str):
+        outp = ctrl.astro_status.get(key, "")
         if outp and os.path.exists(outp):
             subprocess.Popen(["xdg-open", outp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    btn_astro_view.connect("clicked", on_astro_view)
+    btn_astro_photo.connect("clicked", lambda _b: _open_astro_path("last_photo"))
+    btn_astro_video.connect("clicked", lambda _b: _open_astro_path("last_video"))
+    btn_astro_trails.connect("clicked", lambda _b: _open_astro_path("last_trails"))
 
     btn_rec_4k.connect("clicked", lambda _b: ctrl.send_command("RECORD toggle"))
     btn_open_folder.connect(
@@ -1996,8 +2062,9 @@ def run_gui():
             pct = max(0, min(100, int(st.get("pct", 0))))
             prog_astro.set_fraction(pct / 100.0)
             prog_astro.set_text(st.get("message", ""))
-            last_o = st.get("last_output", "")
-            btn_astro_view.set_sensitive(bool(last_o and os.path.exists(last_o)))
+            btn_astro_photo.set_sensitive(bool(st.get("last_photo") and os.path.exists(st["last_photo"])))
+            btn_astro_video.set_sensitive(bool(st.get("last_video") and os.path.exists(st["last_video"])))
+            btn_astro_trails.set_sensitive(bool(st.get("last_trails") and os.path.exists(st["last_trails"])))
             return False
         GLib.idle_add(_apply)
 
